@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     GEMINI_API_KEY: str = ""
     OPENROUTER_API_KEY: str = ""
+    OPENROUTER_MODEL: str = "qwen/qwen3-coder:free"
 
     ADMIN_USERNAME: str = "admin"
     ADMIN_PASSWORD: str = "admin"
@@ -25,10 +26,12 @@ class Settings(BaseSettings):
 
     ENCRYPTION_KEY: str = "ZRjbVPNz8K4ew66tjhEsquQT831JWUQ_smQtvs-ZSNY="
 
-    CORS_ORIGINS: str = "*"
+    CORS_ORIGINS: str = ""
+    FRONTEND_ORIGIN: str = ""
 
     CRON_SECRET: str = ""
 
+    GMAIL_TOKEN_JSON: str = ""
     GMAIL_CLIENT_ID: str = ""
     GMAIL_CLIENT_SECRET: str = ""
     GMAIL_REFRESH_TOKEN: str = ""
@@ -50,8 +53,14 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins(self) -> list[str]:
-        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",")]
-        return [origin for origin in origins if origin]
+        origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+        configured = (self.FRONTEND_ORIGIN, self.CORS_ORIGINS)
+        for value in configured:
+            for origin in value.split(","):
+                cleaned = origin.strip().rstrip("/")
+                if cleaned and cleaned != "*" and cleaned not in origins:
+                    origins.append(cleaned)
+        return origins
 
 
 @lru_cache

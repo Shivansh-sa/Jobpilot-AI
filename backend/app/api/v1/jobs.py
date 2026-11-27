@@ -5,14 +5,18 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.security import TokenError, decode_access_token
-from app.db.models import Job
+from app.db.models import Job, MasterProfile, MatchAnalysis
 from app.db.session import get_db
+from app.services.ai.matcher import (
+    ActiveProfileNotFoundError,
+    analyze_pending_jobs,
+)
 from app.services.discovery.runner import DiscoveryResult, run_discovery
 
 router = APIRouter()
@@ -41,11 +45,24 @@ class JobRead(BaseModel):
     applicant_count_is_estimate: bool
     posted_at: Optional[datetime]
     discovered_at: datetime
+    match_score: Optional[int] = None
+    match_tier: Optional[str] = None
+    is_eligible: Optional[bool] = None
+    ineligibility_reasons: list[str] = Field(default_factory=list)
+    matched_skills: list[str] = Field(default_factory=list)
+    missing_skills: list[str] = Field(default_factory=list)
+    score_explanation: Optional[str] = None
 
 
 class JobListResponse(BaseModel):
     total: int
     items: list[JobRead]
+
+
+class JobAnalysisBatchResult(BaseModel):
+    analyzed_count: int
+    shortlisted_count: int
+    job_ids: list[uuid.UUID]
 
 
 def _unauthorized(detail: str = "Not authenticated") -> HTTPException:
@@ -131,7 +148,43 @@ async def list_jobs(
         .offset(offset)
         .limit(limit)
     )
-    items = [JobRead.model_validate(job) for job in result.scalars().all()]
+    jobs = result.scalars().all()
+    active_profile_id = await session.scalar(
+        select(MasterProfile.id)
+        .where(MasterProfile.is_active.is_(True))
+        .order_by(MasterProfile.created_at.desc())
+        .limit(1)
+    )
+    analysis_by_job: dict[uuid.UUID, MatchAnalysis] = {}
+    if active_profile_id and jobs:
+        analyses = await session.scalars(
+            select(MatchAnalysis)
+            .where(
+                MatchAnalysis.profile_id == active_profile_id,
+                MatchAnalysis.job_id.in_([job.id for job in jobs]),
+            )
+            .order_by(MatchAnalysis.analyzed_at.desc())
+        )
+        for analysis in analyses:
+            analysis_by_job.setdefault(analysis.job_id, analysis)
+
+    items = []
+    for job in jobs:
+        item = JobRead.model_validate(job)
+        analysis = analysis_by_job.get(job.id)
+        if analysis is not None:
+            item = item.model_copy(
+                update={
+                    "match_score": analysis.match_score,
+                    "match_tier": analysis.match_tier.value,
+                    "is_eligible": analysis.is_eligible,
+                    "ineligibility_reasons": analysis.ineligibility_reasons,
+                    "matched_skills": analysis.matched_skills,
+                    "missing_skills": analysis.missing_skills,
+                    "score_explanation": analysis.score_explanation,
+                }
+            )
+        items.append(item)
     return JobListResponse(total=total, items=items)
 
 
@@ -141,3 +194,23 @@ async def discover_jobs(
     _: str = Depends(require_admin_or_cron),
 ) -> DiscoveryResult:
     return await run_discovery(session)
+
+
+@router.post("/jobs/analyze", response_model=JobAnalysisBatchResult)
+async def analyze_jobs(
+    limit: int = Query(default=20, ge=1, le=200),
+    session: AsyncSession = Depends(get_db),
+    _: str = Depends(require_admin_or_cron),
+) -> JobAnalysisBatchResult:
+    try:
+        analyses = await analyze_pending_jobs(session, limit=limit)
+    except ActiveProfileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JobAnalysisBatchResult(
+        analyzed_count=len(analyses),
+        shortlisted_count=sum(
+            analysis.is_eligible and analysis.match_score >= 75
+            for analysis in analyses
+        ),
+        job_ids=[analysis.job_id for analysis in analyses],
+    )

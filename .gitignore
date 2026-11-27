@@ -1,0 +1,11 @@
+.env
+**/.env
+*.env
+backend/token.json
+**/token.json
+backend/jobpilot.db
+backend/generated_resumes/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]

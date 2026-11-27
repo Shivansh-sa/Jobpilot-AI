@@ -12,5 +12,8 @@ aiosqlite==0.20.0
 beautifulsoup4==4.12.3
 feedparser==6.0.11
 httpx==0.27.2
+google-genai
+openai
+reportlab
 pytest==8.3.4
 pytest-asyncio==0.25.0

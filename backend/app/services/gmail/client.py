@@ -1,13 +1,41 @@
+import base64
+import json
 import time
+from email.message import EmailMessage
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 
 from app.core.config import settings
 
+_TOKEN_FILE_PATH = Path(__file__).resolve().parents[3] / "token.json"
+
 
 class GmailError(RuntimeError):
     pass
+
+
+def _load_token_data() -> dict[str, Any]:
+    token_json = settings.GMAIL_TOKEN_JSON
+    if token_json:
+        try:
+            payload = json.loads(token_json)
+        except json.JSONDecodeError as exc:
+            raise GmailError("GMAIL_TOKEN_JSON must contain valid JSON") from exc
+    elif _TOKEN_FILE_PATH.is_file():
+        try:
+            payload = json.loads(_TOKEN_FILE_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise GmailError(
+                "Could not read valid Gmail OAuth data from token.json"
+            ) from exc
+    else:
+        return {}
+
+    if not isinstance(payload, dict):
+        raise GmailError("Gmail OAuth token data must be a JSON object")
+    return payload
 
 
 class GmailClient:
@@ -20,20 +48,27 @@ class GmailClient:
         client: Optional[httpx.AsyncClient] = None,
         timeout: Optional[float] = None,
     ) -> None:
+        token_data = _load_token_data()
         self.client_id = (
-            client_id if client_id is not None else settings.GMAIL_CLIENT_ID
+            client_id
+            if client_id is not None
+            else token_data.get("client_id") or settings.GMAIL_CLIENT_ID
         )
         self.client_secret = (
             client_secret
             if client_secret is not None
-            else settings.GMAIL_CLIENT_SECRET
+            else token_data.get("client_secret") or settings.GMAIL_CLIENT_SECRET
         )
         self.refresh_token = (
             refresh_token
             if refresh_token is not None
-            else settings.GMAIL_REFRESH_TOKEN
+            else token_data.get("refresh_token") or settings.GMAIL_REFRESH_TOKEN
         )
-        self.token_uri = token_uri or settings.GMAIL_TOKEN_URI
+        self.token_uri = (
+            token_uri
+            or token_data.get("token_uri")
+            or settings.GMAIL_TOKEN_URI
+        )
         self._client = client
         self._timeout = (
             timeout
@@ -139,3 +174,37 @@ class GmailClient:
             f"/messages/{message_id}/modify",
             json={"removeLabelIds": ["UNREAD"]},
         )
+
+    async def create_draft(
+        self,
+        to: str,
+        subject: str,
+        body_text: str,
+    ) -> dict[str, Any]:
+        message = EmailMessage()
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body_text)
+        raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+        response = await self._authorized_request(
+            "POST",
+            "/drafts",
+            json={"message": {"raw": raw_message}},
+        )
+        draft = response.json()
+        if not draft.get("id"):
+            raise GmailError("Gmail draft response did not include an id")
+        return draft
+
+    async def send_draft(self, draft_id: str) -> dict[str, Any]:
+        if not draft_id.strip():
+            raise GmailError("A Gmail draft id is required to send")
+        response = await self._authorized_request(
+            "POST",
+            "/drafts/send",
+            json={"id": draft_id},
+        )
+        sent_message = response.json()
+        if not sent_message.get("id"):
+            raise GmailError("Gmail send response did not include a message id")
+        return sent_message

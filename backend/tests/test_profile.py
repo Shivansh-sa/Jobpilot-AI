@@ -1,8 +1,11 @@
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.v1.profile import reset_profile_store
 from app.core.config import settings
@@ -14,21 +17,46 @@ from app.core.security import (
     encrypt_oauth_token,
     verify_access_token,
 )
+from app.db.base import Base
+from app.db.session import create_db_engine, get_db
 from app.main import app
 from app.services.profile_parser import parse_master_profile, parse_profile_text
 
-client = TestClient(app)
-
 
 @pytest.fixture(autouse=True)
-def reset_profile() -> None:
+def reset_profile() -> Iterator[None]:
     reset_profile_store()
     yield
     reset_profile_store()
 
 
-def auth_headers() -> dict[str, str]:
-    response = client.post(
+@pytest_asyncio.fixture
+async def client():
+    engine = create_db_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(
+        bind=engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()
+
+
+async def auth_headers(client: httpx.AsyncClient) -> dict[str, str]:
+    response = await client.post(
         "/api/v1/auth/login",
         json={
             "username": settings.ADMIN_USERNAME,
@@ -39,16 +67,18 @@ def auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-def test_health_check() -> None:
-    response = client.get("/health")
+@pytest.mark.asyncio
+async def test_health_check(client: httpx.AsyncClient) -> None:
+    response = await client.get("/health")
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "healthy"
     assert body["app"] == settings.APP_NAME
 
 
-def test_login_success() -> None:
-    response = client.post(
+@pytest.mark.asyncio
+async def test_login_success(client: httpx.AsyncClient) -> None:
+    response = await client.post(
         "/api/v1/auth/login",
         json={
             "username": settings.ADMIN_USERNAME,
@@ -62,22 +92,27 @@ def test_login_success() -> None:
     assert verify_access_token(body["access_token"]) == settings.ADMIN_USERNAME
 
 
-def test_login_rejects_wrong_password() -> None:
-    response = client.post(
+@pytest.mark.asyncio
+async def test_login_rejects_wrong_password(client: httpx.AsyncClient) -> None:
+    response = await client.post(
         "/api/v1/auth/login",
         json={"username": settings.ADMIN_USERNAME, "password": "wrong-password"},
     )
     assert response.status_code == 401
 
 
-def test_profile_requires_authentication() -> None:
-    assert client.get("/api/v1/profile").status_code == 401
+@pytest.mark.asyncio
+async def test_profile_requires_authentication(client: httpx.AsyncClient) -> None:
+    assert (await client.get("/api/v1/profile")).status_code == 401
     payload = parse_master_profile().model_dump()
-    assert client.put("/api/v1/profile", json=payload).status_code == 401
+    assert (await client.put("/api/v1/profile", json=payload)).status_code == 401
 
 
-def test_get_profile_returns_master_facts() -> None:
-    response = client.get("/api/v1/profile", headers=auth_headers())
+@pytest.mark.asyncio
+async def test_get_profile_returns_master_facts(client: httpx.AsyncClient) -> None:
+    response = await client.get(
+        "/api/v1/profile", headers=await auth_headers(client)
+    )
     assert response.status_code == 200
     profile = response.json()
     assert profile["basics"]["name"] == "Shivansh Srivastava"
@@ -92,17 +127,18 @@ def test_get_profile_returns_master_facts() -> None:
     assert len(profile["education"]) == 1
 
 
-def test_put_profile_updates_profile() -> None:
-    headers = auth_headers()
-    profile = client.get("/api/v1/profile", headers=headers).json()
+@pytest.mark.asyncio
+async def test_put_profile_updates_profile(client: httpx.AsyncClient) -> None:
+    headers = await auth_headers(client)
+    profile = (await client.get("/api/v1/profile", headers=headers)).json()
     profile["basics"]["headline"] = "Python Backend Developer"
     profile["skills"].append("Pytest")
 
-    response = client.put("/api/v1/profile", json=profile, headers=headers)
+    response = await client.put("/api/v1/profile", json=profile, headers=headers)
     assert response.status_code == 200
     assert response.json()["basics"]["headline"] == "Python Backend Developer"
 
-    updated = client.get("/api/v1/profile", headers=headers)
+    updated = await client.get("/api/v1/profile", headers=headers)
     assert updated.status_code == 200
     assert updated.json()["basics"]["headline"] == "Python Backend Developer"
     assert "Pytest" in updated.json()["skills"]
@@ -199,7 +235,10 @@ def test_jwt_roundtrip() -> None:
     assert decode_access_token(token)["sub"] == "admin"
 
 
-def test_invalid_and_expired_jwt_are_rejected() -> None:
+@pytest.mark.asyncio
+async def test_invalid_and_expired_jwt_are_rejected(
+    client: httpx.AsyncClient,
+) -> None:
     with pytest.raises(TokenError):
         decode_access_token("not-a-valid-token")
 
@@ -207,7 +246,7 @@ def test_invalid_and_expired_jwt_are_rejected() -> None:
     with pytest.raises(TokenError):
         decode_access_token(expired)
 
-    response = client.get(
+    response = await client.get(
         "/api/v1/profile",
         headers={"Authorization": f"Bearer {expired}"},
     )

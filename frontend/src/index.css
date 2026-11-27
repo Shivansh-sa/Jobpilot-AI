@@ -1,0 +1,75 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #e7edf2;
+  background: #080d12;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* { box-sizing: border-box; }
+html { min-width: 360px; scroll-behavior: smooth; }
+body { margin: 0; min-width: 360px; min-height: 100vh; }
+button, input, textarea, select { font: inherit; }
+button { cursor: pointer; }
+::selection { color: #0b1306; background: #c4f06b; }
+
+@layer components {
+  .page-wrap { @apply mx-auto w-full max-w-[1240px] px-5 sm:px-8; }
+  .brand-mark { @apply flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-acid/20 bg-acid/[0.08] text-acid; }
+  .button-primary { @apply inline-flex items-center gap-2 rounded-lg bg-acid px-4 py-3 text-xs font-semibold tracking-wide text-[#14200a] transition hover:bg-[#d2f68b] focus:outline-none focus:ring-2 focus:ring-acid/50; }
+  .button-secondary { @apply inline-flex items-center gap-2 rounded-lg border border-white/[0.12] bg-white/[0.025] px-4 py-3 text-xs font-medium text-slate-200 transition hover:border-white/25 hover:bg-white/[0.05] focus:outline-none focus:ring-2 focus:ring-white/20; }
+  .button-quiet { @apply inline-flex items-center gap-2 text-xs text-slate-400 transition hover:text-white; }
+  .eyebrow { @apply text-[10px] font-semibold uppercase tracking-[0.2em] text-acid; }
+  .section-title { @apply text-2xl font-semibold tracking-tight text-white sm:text-3xl; }
+  .page-title { @apply text-3xl font-semibold tracking-tight text-white sm:text-4xl; }
+  .panel-card { @apply rounded-xl border border-white/[0.08] bg-panel; }
+  .panel-kicker { @apply text-[10px] font-semibold uppercase tracking-[0.17em] text-slate-500; }
+  .metric-card { @apply rounded-xl border border-white/[0.08] bg-panel p-5; }
+  .metric-kicker { @apply text-[10px] font-semibold uppercase tracking-[0.13em] text-slate-500; }
+  .metric-dot { @apply h-2 w-2 rounded-full bg-acid; }
+  .metric-dot-1 { @apply bg-blue-300; }
+  .metric-dot-2 { @apply bg-emerald-300; }
+  .metric-dot-3 { @apply bg-violet-300; }
+  .pipeline-node { @apply flex items-center gap-3 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-3.5; }
+  .pipeline-icon { @apply flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.04]; }
+  .pipeline-node b { @apply block truncate text-xs font-medium text-slate-200; }
+  .pipeline-node small { @apply mt-1 block truncate text-[10px] text-slate-500; }
+  .pipeline-connector { @apply ml-[29px] h-3 border-l border-dashed border-slate-700; }
+  .funnel-stage { @apply rounded-lg border border-white/[0.07] bg-white/[0.02] p-4; }
+  .value-card { @apply rounded-xl border border-white/[0.07] bg-white/[0.02] p-5; }
+  .mobile-nav-link { @apply rounded-lg px-3 py-2.5 text-sm text-slate-300 hover:bg-white/[0.04]; }
+  .side-link { @apply flex items-center gap-3 rounded-lg px-3 py-2.5 text-xs font-medium text-slate-500 transition hover:bg-white/[0.035] hover:text-slate-200; }
+  .side-link-active { @apply bg-acid/[0.07] text-acid hover:text-acid; }
+  .field-label { @apply block text-xs font-medium text-slate-300; }
+  .field-input { @apply mt-2 block w-full rounded-lg border border-white/[0.1] bg-[#0b1118] px-3 py-2.5 text-sm text-slate-200 outline-none transition placeholder:text-slate-600 focus:border-acid/50 focus:ring-2 focus:ring-acid/10; }
+  .search-field { @apply flex min-w-[250px] items-center gap-2 rounded-lg border border-white/[0.09] bg-white/[0.02] px-3 py-2 text-slate-500 focus-within:border-acid/40; }
+  .search-field input { @apply w-full bg-transparent text-xs text-slate-200 outline-none placeholder:text-slate-600; }
+  .company-avatar { @apply flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/[0.08] bg-white/[0.035] text-slate-400; }
+  .tier-pill { @apply rounded-full border px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider; }
+  .tier-strong { @apply border-emerald-300/20 bg-emerald-300/[0.07] text-emerald-200; }
+  .tier-moderate { @apply border-yellow-300/20 bg-yellow-300/[0.07] text-yellow-100; }
+  .tier-weak { @apply border-slate-300/15 bg-slate-300/[0.05] text-slate-400; }
+  .tier-ineligible { @apply border-red-300/20 bg-red-300/[0.07] text-red-200; }
+  .tier-unknown { @apply border-white/[0.08] bg-white/[0.03] text-slate-500; }
+  .status-tag { @apply inline-flex rounded-full border border-white/[0.1] bg-white/[0.035] px-2.5 py-1 text-[10px] font-medium text-slate-300; }
+  .skill-tag { @apply rounded-md border border-acid/10 bg-acid/[0.04] px-2 py-1 text-[10px] text-slate-300; }
+  .empty-state { @apply flex min-h-[190px] flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] text-center; }
+  .job-card { @apply rounded-xl border border-white/[0.08] bg-panel p-4 transition hover:border-white/[0.14] sm:p-5; }
+}
+
+.hero-grid {
+  background-color: #080d12;
+  background-image: linear-gradient(rgba(152, 177, 190, .035) 1px, transparent 1px), linear-gradient(90deg, rgba(152, 177, 190, .035) 1px, transparent 1px);
+  background-size: 46px 46px;
+}
+.hero-glow { position: absolute; width: 650px; height: 650px; left: 18%; top: -50%; border-radius: 9999px; background: radial-gradient(circle, rgba(182, 232, 99, .07), transparent 68%); pointer-events: none; }
+.status-pulse { position: relative; display: inline-block; width: 6px; height: 6px; border-radius: 999px; background: #c4f06b; box-shadow: 0 0 11px rgba(196, 240, 107, .55); }
+.job-card { scroll-margin-top: 90px; }
