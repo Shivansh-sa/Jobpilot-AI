@@ -1,0 +1,12 @@
+cat << 'EOF' > .gitignore
+.env
+*.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.sqlite3
+generated_resumes/
+.DS_Store
+EOF

@@ -1,0 +1,26 @@
+{
+  "greenhouse": [
+    {"slug": "anthropic", "company_name": "Anthropic"},
+    {"slug": "gitlab", "company_name": "GitLab"},
+    {"slug": "stripe", "company_name": "Stripe"},
+    {"slug": "coinbase", "company_name": "Coinbase"},
+    {"slug": "databricks", "company_name": "Databricks"},
+    {"slug": "figma", "company_name": "Figma"},
+    {"slug": "discord", "company_name": "Discord"},
+    {"slug": "reddit", "company_name": "Reddit"},
+    {"slug": "dropbox", "company_name": "Dropbox"},
+    {"slug": "cloudflare", "company_name": "Cloudflare"},
+    {"slug": "twilio", "company_name": "Twilio"},
+    {"slug": "asana", "company_name": "Asana"},
+    {"slug": "instacart", "company_name": "Instacart"},
+    {"slug": "robinhood", "company_name": "Robinhood"},
+    {"slug": "brex", "company_name": "Brex"},
+    {"slug": "ramp", "company_name": "Ramp"},
+    {"slug": "scaleai", "company_name": "Scale AI"}
+  ],
+  "lever": [
+    {"slug": "spotify", "company_name": "Spotify"},
+    {"slug": "neon", "company_name": "Neon"},
+    {"slug": "toptal", "company_name": "Toptal"}
+  ]
+}
