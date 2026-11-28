@@ -14,8 +14,9 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./jobpilot.db"
 
     GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-3.1-flash-lite"
     OPENROUTER_API_KEY: str = ""
-    OPENROUTER_MODEL: str = "qwen/qwen3-coder:free"
+    OPENROUTER_MODEL: str = "google/gemma-4-31b-it:free"
 
     ADMIN_USERNAME: str = "admin"
     ADMIN_PASSWORD: str = "admin"
