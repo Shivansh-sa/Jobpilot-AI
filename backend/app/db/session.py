@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 from typing import Optional
 
 from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -37,6 +38,16 @@ def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
     cursor.close()
 
 
+def _uses_transaction_pooler(url: str) -> bool:
+    try:
+        parsed = make_url(url)
+    except Exception:
+        return False
+    if not parsed.drivername.startswith("postgresql"):
+        return False
+    return parsed.port == 6543
+
+
 def create_db_engine(database_url: Optional[str] = None) -> AsyncEngine:
     url = to_async_database_url(database_url or settings.DATABASE_URL)
     engine_kwargs: dict = {"echo": False}
@@ -44,6 +55,12 @@ def create_db_engine(database_url: Optional[str] = None) -> AsyncEngine:
         engine_kwargs["connect_args"] = {"check_same_thread": False}
         if ":memory:" in url:
             engine_kwargs["poolclass"] = StaticPool
+    elif _uses_transaction_pooler(url):
+        engine_kwargs["connect_args"] = {
+            "statement_cache_size": 0,
+            "prepared_statement_cache_size": 0,
+            "prepared_statement_name_func": lambda: "",
+        }
     engine = create_async_engine(url, **engine_kwargs)
     if url.startswith("sqlite"):
         event.listens_for(engine.sync_engine, "connect")(_set_sqlite_pragma)

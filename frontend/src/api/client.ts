@@ -41,3 +41,30 @@ export async function apiRequest<T>(
   if (response.status === 204) return undefined as T
   return (await response.json()) as T
 }
+
+export async function downloadFile(path: string, filename: string): Promise<void> {
+  const headers = new Headers()
+  const token = localStorage.getItem('jobpilot-token')
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+
+  const response = await fetch(`${API_BASE_URL}/api/v1${path}`, { headers })
+  if (!response.ok) {
+    let detail = `Request failed (${response.status})`
+    try {
+      const body = (await response.json()) as { detail?: string }
+      if (body.detail) detail = body.detail
+    } catch {
+      // Keep the HTTP status message when the server does not return JSON.
+    }
+    throw new ApiError(detail, response.status)
+  }
+
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}

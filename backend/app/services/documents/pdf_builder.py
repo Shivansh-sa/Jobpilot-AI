@@ -17,6 +17,20 @@ _FONT_SIZES = (10, 9, 8, 7)
 _PAGE_MARGIN = 34
 
 
+def resolve_resume_pdf_path(path_value: str | None) -> Path | None:
+    if not path_value:
+        return None
+    try:
+        root = GENERATED_RESUMES_DIR.resolve()
+        path = Path(path_value).resolve(strict=True)
+        path.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if path.suffix.lower() != ".pdf" or not path.is_file():
+        return None
+    return path
+
+
 def _paragraph_text(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return " | ".join(str(item) for item in value)

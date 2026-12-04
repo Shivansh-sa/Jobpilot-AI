@@ -1,9 +1,9 @@
-import { Check, FileText, LoaderCircle, X } from 'lucide-react'
+import { Check, Copy, Download, ExternalLink, FileText, LoaderCircle, X } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { apiRequest } from '../api/client'
+import { apiRequest, downloadFile } from '../api/client'
 import { ErrorNotice, Loading } from '../components/Feedback'
-import type { Application } from '../types'
+import type { Application, BrowserApplyBatchResponse, BrowserApplyResponse, DailyLogResponse } from '../types'
 
 interface ListResponse<T> { total: number; items: T[] }
 const visibleStatuses = new Set(['Shortlisted', 'Pending Approval', 'Applied', 'Interview', 'Rejected', 'Selected'])
@@ -12,15 +12,31 @@ const postStatusOptions: Record<string, string[]> = {
   'HR Contacted': ['Application Failed', 'Interview', 'Rejected', 'Selected', 'Withdrawn'],
   Interview: ['Rejected', 'Selected', 'Withdrawn'],
 }
+const channelLabel = (channel: string) => channel === 'auto_email' ? 'Auto Email' : channel === 'browser_agent' ? 'Browser Agent' : 'Portal'
+
+function ChromeDebuggingHint() {
+  return (
+    <details className="mt-3 rounded-lg border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs text-slate-400">
+      <summary className="cursor-pointer font-medium text-slate-300">Use your logged-in Chrome session</summary>
+      <p className="mt-2 leading-5">Launch this dedicated Chrome profile with remote debugging, then sign in to the job boards in that window:</p>
+      <code className="mt-2 block overflow-x-auto rounded bg-black/20 p-2 text-[11px] text-acid">chrome.exe --remote-debugging-port=9222 --user-data-dir="C:\chrome-jobpilot"</code>
+    </details>
+  )
+}
 
 export default function ApprovalsPage() {
   const [items, setItems] = useState<Application[]>([])
+  const [dailyLog, setDailyLog] = useState<DailyLogResponse | null>(null)
   const [selected, setSelected] = useState<Application | null>(null)
   const [loading, setLoading] = useState(true)
+  const [dailyLoading, setDailyLoading] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [agentBusy, setAgentBusy] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [browserPausedApplicationId, setBrowserPausedApplicationId] = useState('')
   const [error, setError] = useState('')
+  const [dailyError, setDailyError] = useState('')
   const [notice, setNotice] = useState('')
-  const [confirmation, setConfirmation] = useState('')
   const [notes, setNotes] = useState('')
   const [followUpDate, setFollowUpDate] = useState('')
 
@@ -36,7 +52,18 @@ export default function ApprovalsPage() {
       setLoading(false)
     }
   }, [])
-  useEffect(() => { void load() }, [load])
+  const loadDailyLog = useCallback(async () => {
+    setDailyLoading(true)
+    setDailyError('')
+    try {
+      setDailyLog(await apiRequest<DailyLogResponse>('/applications/daily-log'))
+    } catch (reason) {
+      setDailyError(reason instanceof Error ? reason.message : 'Could not load today’s application log.')
+    } finally {
+      setDailyLoading(false)
+    }
+  }, [])
+  useEffect(() => { void load(); void loadDailyLog() }, [load, loadDailyLog])
 
   async function prepare(application: Application) {
     setBusy(true); setError('')
@@ -48,15 +75,99 @@ export default function ApprovalsPage() {
     finally { setBusy(false) }
   }
 
-  async function approve(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function approve() {
     if (!selected) return
     setBusy(true); setError('')
     try {
-      const updated = await apiRequest<Application>(`/applications/${selected.id}/approve`, { method: 'POST', body: JSON.stringify({ confirmation_reference: confirmation }) })
-      setSelected(updated); setConfirmation(''); setNotice('Application marked as applied.'); await load()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not approve application.') }
+      const updated = await apiRequest<Application>(`/applications/${selected.id}/approve`, { method: 'POST', body: JSON.stringify({}) })
+      setSelected(updated); setNotice('Application email dispatched and recorded.'); await Promise.all([load(), loadDailyLog()])
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not send application email.') }
     finally { setBusy(false) }
+  }
+
+  async function markApplied() {
+    if (!selected) return
+    if (selected.id !== browserPausedApplicationId && selected.apply_url) {
+      window.open(selected.apply_url, '_blank', 'noopener,noreferrer')
+    }
+    setBusy(true); setError('')
+    try {
+      const updated = await apiRequest<Application>(`/applications/${selected.id}/mark-applied`, { method: 'POST', body: JSON.stringify({}) })
+      setSelected(updated); setBrowserPausedApplicationId(''); setNotice('Portal application marked as applied.'); await Promise.all([load(), loadDailyLog()])
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not mark application as applied.') }
+    finally { setBusy(false) }
+  }
+
+  async function autoApply(application: Application) {
+    setAgentBusy(true); setError('')
+    try {
+      const result = await apiRequest<BrowserApplyResponse>(`/applications/${application.id}/auto-apply-browser`, { method: 'POST' })
+      setSelected(result.application)
+      if (result.status === 'submitted') {
+        setBrowserPausedApplicationId('')
+        setNotice('Submitted by Browser Agent and added to Applied Jobs Today.')
+        await Promise.all([load(), loadDailyLog()])
+      } else {
+        setBrowserPausedApplicationId(result.application.id)
+        const screenshot = result.screenshot_path ? ` Screenshot: ${result.screenshot_path}` : ''
+        setNotice(`Paused for CAPTCHA / Manual Step. ${result.reason ?? 'Complete the application manually.'} Complete it in the browser window on the machine running JobPilot, then mark applied only after successful submission.${screenshot}`)
+        await load()
+      }
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Browser Agent could not apply to this job.') }
+    finally { setAgentBusy(false) }
+  }
+
+  async function autoApplyBatch() {
+    setBatchBusy(true); setError('')
+    try {
+      const result = await apiRequest<BrowserApplyBatchResponse>('/applications/auto-apply-batch', { method: 'POST' })
+      const submitted = result.items.filter((item) => item.status === 'submitted').length
+      const paused = result.items.find((item) => item.status === 'needs_human_input')
+      const failed = result.items.find((item) => item.status === 'error')
+      if (paused) {
+        setSelected(paused.application)
+        setNotes(paused.application.notes ?? '')
+        setFollowUpDate(paused.application.follow_up_date ?? '')
+        setBrowserPausedApplicationId(paused.application.id)
+        setNotice(`Paused for CAPTCHA / Manual Step at ${paused.application.company_name}: ${paused.reason ?? 'Complete the application manually in the opened browser window.'}`)
+      } else if (failed && !submitted) {
+        setNotice(`Browser Agent stopped at ${failed.application.company_name}: ${failed.reason ?? 'Application could not be completed.'}`)
+      } else {
+        setNotice(`Browser Agent submitted ${submitted} application${submitted === 1 ? '' : 's'}; ${submitted ? 'they are' : 'no applications were'} added to Applied Jobs Today.${failed ? ` Stopped at ${failed.application.company_name}: ${failed.reason ?? 'manual follow-up required.'}` : ''}`)
+      }
+      await Promise.all([load(), loadDailyLog()])
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Browser Agent batch could not run.') }
+    finally { setBatchBusy(false) }
+  }
+
+  async function downloadResume() {
+    if (!selected) return
+    const filename = `${selected.company_name}_${selected.job_title}_resume.pdf`.replace(/[^A-Za-z0-9._-]+/g, '_')
+    setBusy(true); setError('')
+    try {
+      await downloadFile(`/applications/${selected.id}/resume`, filename)
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not download resume PDF.') }
+    finally { setBusy(false) }
+  }
+
+  async function copyTodayReport() {
+    if (!dailyLog) return
+    const today = dailyLog.groups.find((group) => group.date === dailyLog.today)
+    const dateLabel = new Intl.DateTimeFormat(undefined, { dateStyle: 'full' }).format(new Date(`${dailyLog.today}T00:00:00`))
+    const rows = today?.items ?? []
+    const report = [
+      `Applied Jobs Today — ${dateLabel}`,
+      `Total: ${today?.count ?? 0}`,
+      '',
+      'Company | Role | Match Score | Channel | Time',
+      ...rows.map((item) => `${item.company} | ${item.job_title} | ${item.match_score}/100 | ${channelLabel(item.channel)} | ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog.timezone }).format(new Date(item.applied_at))}`),
+    ].join('\n')
+    try {
+      await navigator.clipboard.writeText(report)
+      setNotice("Today's application report copied.")
+    } catch {
+      setDailyError('Could not copy the report. Clipboard access may be unavailable in this browser.')
+    }
   }
 
   async function updateProgress(event: FormEvent<HTMLFormElement>) {
@@ -79,14 +190,35 @@ export default function ApprovalsPage() {
   }
 
   function showDetails(application: Application) {
-    setSelected(application); setConfirmation(''); setNotes(application.notes ?? ''); setFollowUpDate(application.follow_up_date ?? '')
+    setSelected(application); setNotes(application.notes ?? ''); setFollowUpDate(application.follow_up_date ?? '')
   }
+
+  const browserPaused = selected?.id === browserPausedApplicationId
+  const todayGroup = dailyLog?.groups.find((group) => group.date === dailyLog.today)
+  const todayLabel = dailyLog
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'full' }).format(new Date(`${dailyLog.today}T00:00:00`))
+    : ''
 
   return (
     <div className="page-wrap py-9 sm:py-12">
-      <div className="flex flex-wrap items-end justify-between gap-5"><div><p className="eyebrow">Private workspace / human gate</p><h1 className="page-title mt-2">Approval queue</h1><p className="mt-2 text-sm text-slate-400">Review every tailored document and explicitly confirm before marking an application as submitted.</p></div><span className="rounded-full border border-amber-300/15 bg-amber-300/[0.05] px-3 py-2 text-[10px] font-medium uppercase tracking-wider text-amber-200">Manual approval required</span></div>
-      {notice && <p role="status" className="mt-5 rounded-lg border border-acid/15 bg-acid/[0.05] px-4 py-3 text-sm text-acid">{notice}</p>}
+      <div className="flex flex-wrap items-end justify-between gap-5"><div><p className="eyebrow">Private workspace / human review</p><h1 className="page-title mt-2">Approval queue</h1><p className="mt-2 text-sm text-slate-400">Review tailored documents, submit manually, or let the Browser Agent apply. CAPTCHA and login steps pause for you.</p></div><div className="flex flex-wrap items-center gap-3"><span className="rounded-full border border-amber-300/15 bg-amber-300/[0.05] px-3 py-2 text-[10px] font-medium uppercase tracking-wider text-amber-200">Human review available</span><button type="button" disabled={batchBusy || agentBusy} onClick={() => void autoApplyBatch()} className="button-primary disabled:opacity-50">{batchBusy ? <LoaderCircle size={15} className="animate-spin" /> : <Check size={15} />} {batchBusy ? 'Agent filling forms...' : 'Run Auto-Apply on Shortlisted (Max 3)'}</button></div></div>
+      {notice && <p role="status" className="mt-5 break-all rounded-lg border border-acid/15 bg-acid/[0.05] px-4 py-3 text-sm text-acid">{notice}</p>}
       {error && <div className="mt-4"><ErrorNotice message={error} onRetry={() => void load()} /></div>}
+      <section aria-labelledby="applied-today-heading" className="panel-card mt-7 p-5 sm:p-7">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div><p className="panel-kicker">Daily application activity</p><h2 id="applied-today-heading" className="mt-1 text-lg font-semibold text-white">Applied Jobs Today</h2><p className="mt-1 text-xs text-slate-500">{todayLabel || 'Loading today’s date'}</p></div>
+          <div className="flex items-center gap-3"><span className="rounded-lg border border-acid/15 bg-acid/[0.05] px-3 py-2 text-sm font-semibold text-acid">{dailyLoading ? '…' : todayGroup?.count ?? 0} applied</span><button type="button" disabled={dailyLoading || !dailyLog} onClick={() => void copyTodayReport()} className="button-secondary !px-3 !py-2 disabled:opacity-50"><Copy size={14} /> Copy Today’s Report</button></div>
+        </div>
+        {dailyError && <p role="alert" className="mt-4 text-xs text-red-300">{dailyError}</p>}
+        {dailyLoading ? <p className="mt-5 text-sm text-slate-500">Loading today’s applications…</p> : (todayGroup?.items.length ?? 0) === 0 ? <p className="mt-5 text-sm text-slate-500">No applications recorded today.</p> : (
+          <div className="mt-5 overflow-x-auto">
+            <table className="w-full min-w-[640px] text-left text-xs">
+              <thead className="text-[10px] uppercase tracking-wider text-slate-500"><tr><th className="pb-3 pr-4 font-medium">Company</th><th className="pb-3 pr-4 font-medium">Role</th><th className="pb-3 pr-4 font-medium">Match Score</th><th className="pb-3 pr-4 font-medium">Channel</th><th className="pb-3 font-medium">Time</th></tr></thead>
+              <tbody>{todayGroup?.items.map((item) => <tr key={item.id} className="border-t border-white/[0.06] text-slate-300"><td className="py-3 pr-4 font-medium text-white">{item.company}</td><td className="py-3 pr-4">{item.job_title}</td><td className="py-3 pr-4">{item.match_score}/100</td><td className="py-3 pr-4">{channelLabel(item.channel)}</td><td className="py-3">{new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog?.timezone }).format(new Date(item.applied_at))}</td></tr>)}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
       {loading ? <Loading label="Loading approval queue" /> : items.length === 0 ? <div className="empty-state mt-7"><FileText size={26} className="text-slate-600" /><p className="mt-3 text-sm text-slate-300">No applications in the review funnel yet.</p></div> : (
         <div className="mt-6 overflow-hidden rounded-xl border border-white/[0.08]">
           <div className="hidden grid-cols-[1.5fr_1fr_.7fr_.8fr] gap-4 bg-white/[0.025] px-5 py-3 text-[10px] font-semibold uppercase tracking-[.16em] text-slate-600 md:grid"><span>Role</span><span>Company</span><span>Match</span><span>Status</span></div>
@@ -99,11 +231,13 @@ export default function ApprovalsPage() {
           <div className="flex items-start justify-between gap-4"><div><p className="eyebrow">Application review</p><h2 className="mt-2 text-xl font-semibold text-white">{selected.job_title}</h2><p className="mt-1 text-sm text-slate-400">{selected.company_name} · {selected.match_score}/100 match</p></div><button aria-label="Close review" onClick={() => setSelected(null)} className="rounded-lg p-2 text-slate-500 hover:bg-white/5 hover:text-white"><X size={18} /></button></div>
           {error && <div className="mt-5"><ErrorNotice message={error} /></div>}
           <div className="mt-6 flex items-center justify-between rounded-xl border border-white/[0.08] bg-white/[0.025] px-4 py-3"><span className="text-xs text-slate-400">Current status</span><span className={`status-tag status-${selected.status.toLowerCase().replace(/ /g, '-')}`}>{selected.status}</span></div>
-          {selected.status === 'Shortlisted' && <button disabled={busy} onClick={() => void prepare(selected)} className="button-primary mt-5 w-full justify-center disabled:opacity-50">{busy ? <LoaderCircle size={15} className="animate-spin" /> : <FileText size={15} />} Prepare resume &amp; cover letter</button>}
+          {selected.status === 'Shortlisted' && <><button disabled={busy || agentBusy} onClick={() => void prepare(selected)} className="button-secondary mt-5 w-full justify-center disabled:opacity-50">{busy ? <LoaderCircle size={15} className="animate-spin" /> : <FileText size={15} />} Prepare resume &amp; cover letter</button><button type="button" disabled={busy || agentBusy || batchBusy} onClick={() => void autoApply(selected)} className="button-primary mt-3 w-full justify-center disabled:opacity-50">{agentBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ExternalLink size={15} />} {agentBusy ? 'Agent filling form...' : 'Auto-Apply via Browser Agent'}</button><ChromeDebuggingHint /></>}
           {selected.status === 'Pending Approval' && <>
-            <div className="mt-6 rounded-xl border border-white/[0.08] bg-white/[0.025] p-4"><div className="flex items-center gap-2 text-xs font-medium text-slate-300"><FileText size={15} className="text-acid" /> Tailored resume PDF</div><p className="mt-2 break-all text-xs leading-5 text-slate-500">{selected.resume_version_path || 'No resume file path returned.'}</p><p className="mt-2 text-[10px] text-slate-600">The API returns a server-side file path; it does not expose a browser preview or download endpoint.</p></div>
+            <div className="mt-6 rounded-xl border border-white/[0.08] bg-white/[0.025] p-4"><div className="flex items-center gap-2 text-xs font-medium text-slate-300"><FileText size={15} className="text-acid" /> Tailored resume PDF</div><button type="button" disabled={busy || !selected.resume_version_path} onClick={() => void downloadResume()} className="button-secondary mt-3 disabled:opacity-50"><Download size={14} /> Download Resume PDF</button></div>
             <div className="mt-4 rounded-xl border border-white/[0.08] bg-white/[0.025] p-4"><h3 className="text-xs font-medium text-slate-300">Generated cover letter</h3><p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-slate-400">{selected.cover_letter_text || 'No cover letter available.'}</p></div>
-            <form onSubmit={(event) => void approve(event)} className="mt-5 rounded-xl border border-amber-300/15 bg-amber-300/[0.035] p-4"><p className="text-xs font-medium text-amber-100">Confirm submission outside JobPilot</p><p className="mt-1 text-[11px] leading-5 text-slate-500">Only mark this as applied after you have submitted the application yourself.</p><label className="field-label mt-4">Confirmation reference<input required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} className="field-input" placeholder="Application portal reference or confirmation ID" /></label><button disabled={busy} className="button-primary mt-4 w-full justify-center !bg-amber-300 !text-[#18200b] disabled:opacity-50"><Check size={15} /> Confirm &amp; mark applied</button></form>
+            <div className="mt-5 grid gap-3 sm:grid-cols-2"><button type="button" disabled={busy || agentBusy || batchBusy} onClick={() => void approve()} className="button-primary justify-center disabled:opacity-50">{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Check size={15} />} Approve &amp; Auto-Send</button><button type="button" disabled={busy || agentBusy || batchBusy} onClick={() => void markApplied()} className="button-secondary justify-center disabled:opacity-50">{browserPaused ? <Check size={15} /> : <ExternalLink size={15} />} {browserPaused ? 'I submitted manually — Mark Applied' : 'Open Portal & Mark Applied'}</button></div>
+            <button type="button" disabled={busy || agentBusy || batchBusy} onClick={() => void autoApply(selected)} className="button-primary mt-3 w-full justify-center disabled:opacity-50">{agentBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ExternalLink size={15} />} {agentBusy ? 'Agent filling form...' : 'Auto-Apply via Browser Agent'}</button>
+            <ChromeDebuggingHint />
           </>}
           {!['Shortlisted', 'Pending Approval'].includes(selected.status) && <form onSubmit={(event) => void updateProgress(event)} className="mt-6 space-y-4 rounded-xl border border-white/[0.08] bg-white/[0.025] p-4"><h3 className="text-sm font-medium text-white">Update tracking</h3><label className="field-label">Next status<select name="status" className="field-input"><option value="">Keep {selected.status}</option>{(postStatusOptions[selected.status] ?? []).map((status) => <option key={status} value={status}>{status}</option>)}</select></label><label className="field-label">Notes<textarea rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} className="field-input resize-y" /></label><label className="field-label">Follow-up date<input type="date" value={followUpDate} onChange={(event) => setFollowUpDate(event.target.value)} className="field-input" /></label><button disabled={busy} className="button-secondary w-full justify-center disabled:opacity-50">{busy ? 'Saving…' : 'Save tracking update'}</button></form>}
         </section>

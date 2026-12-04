@@ -1,9 +1,13 @@
 import json
+import logging
+import re
 
 from app.db.models import Job
 from app.schemas.ai_outputs import TailoredDocumentResult
 from app.schemas.profile import Profile
 from app.services.ai.llm_router import generate_structured
+
+logger = logging.getLogger(__name__)
 
 DOCUMENT_SYSTEM_INSTRUCTION = """Tailor resume content and a cover letter for the
 provided job using only the verified candidate facts supplied. Never invent
@@ -29,6 +33,132 @@ def _verified_profile_facts(profile: Profile) -> dict:
     }
 
 
+def _job_terms(job: Job) -> set[str]:
+    text = " ".join(
+        (
+            job.job_title,
+            job.company_name,
+            job.description_clean or job.description_raw or "",
+        )
+    ).casefold()
+    stop_words = {
+        "and", "are", "for", "from", "job", "our", "the", "this", "with",
+    }
+    return {
+        term
+        for term in re.findall(r"[a-z0-9+#.]+", text)
+        if len(term) > 1 and term not in stop_words
+    }
+
+
+def _relevance_score(value: str, terms: set[str]) -> int:
+    return len(set(re.findall(r"[a-z0-9+#.]+", value.casefold())) & terms)
+
+
+def _deterministic_document(
+    profile: Profile,
+    job: Job,
+) -> TailoredDocumentResult:
+    terms = _job_terms(job)
+    ranked_skills = sorted(
+        (
+            (_relevance_score(skill, terms), index, skill)
+            for index, skill in enumerate(profile.skills)
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )
+    selected_skills = [
+        skill for score, _, skill in ranked_skills if score > 0
+    ]
+
+    experience = sorted(
+        enumerate(profile.experience),
+        key=lambda item: (
+            -_relevance_score(
+                " ".join(
+                    (
+                        item[1].role,
+                        item[1].company,
+                        *item[1].description,
+                    )
+                ),
+                terms,
+            ),
+            item[0],
+        ),
+    )
+    projects = sorted(
+        enumerate(profile.projects),
+        key=lambda item: (
+            -_relevance_score(
+                " ".join(
+                    (
+                        item[1].name,
+                        item[1].description,
+                        *item[1].technologies,
+                    )
+                ),
+                terms,
+            ),
+            item[0],
+        ),
+    )
+    tailored_experience = [
+        {
+            "role": item.role,
+            "company": item.company,
+            "start_date": item.start_date or "",
+            "end_date": item.end_date or "",
+            "bullets": item.description,
+        }
+        for _, item in experience[:5]
+    ]
+    tailored_projects = [
+        {
+            "name": item.name,
+            "description": item.description,
+            "technologies": item.technologies,
+        }
+        for _, item in projects[:5]
+    ]
+
+    highlights: list[str] = []
+    if selected_skills:
+        highlights.append(f"skills in {', '.join(selected_skills[:5])}")
+    if experience:
+        item = experience[0][1]
+        highlights.append(f"experience as {item.role} at {item.company}")
+    if projects:
+        highlights.append(f"projects such as {projects[0][1].name}")
+    background = "; ".join(highlights)
+
+    summary = (
+        f"Candidate pursuing the {job.job_title} role at {job.company_name}."
+    )
+    if background:
+        summary += f" Relevant verified background includes {background}."
+
+    cover_letter = (
+        f"Dear Hiring Team,\n\n"
+        f"I am interested in the {job.job_title} position at "
+        f"{job.company_name}."
+    )
+    if background:
+        cover_letter += f" My background includes {background}."
+    cover_letter += (
+        f"\n\nI would welcome the opportunity to discuss how my background "
+        f"may support the {job.job_title} role."
+    )
+
+    return TailoredDocumentResult(
+        professional_summary=summary,
+        selected_skills=selected_skills,
+        tailored_experience=tailored_experience,
+        tailored_projects=tailored_projects,
+        cover_letter_text=cover_letter,
+    )
+
+
 async def generate_tailored_document(
     profile: Profile, job: Job
 ) -> TailoredDocumentResult:
@@ -37,19 +167,26 @@ async def generate_tailored_document(
         "company": job.company_name,
         "description": job.description_clean or job.description_raw or "",
     }
-    result = await generate_structured(
-        prompt=(
-            "Create a factual, tailored resume summary, selected skills, "
-            "experience and project entries, and a concise cover letter.\n\n"
-            "VERIFIED CANDIDATE FACTS:\n"
-            f"{json.dumps(_verified_profile_facts(profile), ensure_ascii=True, indent=2)}"
-            "\n\nJOB:\n"
-            f"{json.dumps(job_facts, ensure_ascii=True, indent=2)}"
-        ),
-        system_instruction=DOCUMENT_SYSTEM_INSTRUCTION,
-        response_model=TailoredDocumentResult,
-        temperature=0.1,
-    )
+    try:
+        result = await generate_structured(
+            prompt=(
+                "Create a factual, tailored resume summary, selected skills, "
+                "experience and project entries, and a concise cover letter.\n\n"
+                "VERIFIED CANDIDATE FACTS:\n"
+                f"{json.dumps(_verified_profile_facts(profile), ensure_ascii=True, indent=2)}"
+                "\n\nJOB:\n"
+                f"{json.dumps(job_facts, ensure_ascii=True, indent=2)}"
+            ),
+            system_instruction=DOCUMENT_SYSTEM_INSTRUCTION,
+            response_model=TailoredDocumentResult,
+            temperature=0.1,
+        )
+    except Exception:
+        logger.warning(
+            "Structured document generation failed; using verified profile fallback",
+            exc_info=True,
+        )
+        result = _deterministic_document(profile, job)
 
     verified_skills = {skill.casefold(): skill for skill in profile.skills}
     selected_skills: list[str] = []

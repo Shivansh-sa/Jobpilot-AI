@@ -144,6 +144,50 @@ async def test_put_profile_updates_profile(client: httpx.AsyncClient) -> None:
     assert "Pytest" in updated.json()["skills"]
 
 
+@pytest.mark.asyncio
+async def test_put_profile_accepts_sparse_payload(client: httpx.AsyncClient) -> None:
+    headers = await auth_headers(client)
+    payload = {
+        "basics": {"name": "Shivansh Srivastava"},
+        "target_roles": ["Python Backend Developer"],
+        "skills": ["Python"],
+        "experience": [],
+        "projects": [],
+        "education": [
+            {
+                "institution": "KMCLU",
+                "degree": "B.Tech",
+                "year": 2027,
+            }
+        ],
+        "certifications": ["AWS"],
+    }
+
+    response = await client.put(
+        "/api/v1/profile", json=payload, headers=headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["preferences"]["work_mode"] == "Remote"
+    assert body["preferences"]["employment_type"] == "Full-time"
+    assert body["preferences"]["target_salary"] == "Negotiable"
+    assert body["education"][0]["year"] == "2027"
+    assert body["certifications"][0]["name"] == "AWS"
+
+    payload["preferences"] = {
+        "target_salary": "INR 20000",
+        "employment_type": None,
+        "work_mode": None,
+    }
+    response = await client.put(
+        "/api/v1/profile", json=payload, headers=headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["preferences"]["employment_type"] == "Full-time"
+    assert body["preferences"]["work_mode"] == "Remote"
+
+
 def test_parser_matches_verified_master_facts() -> None:
     profile = parse_master_profile()
 

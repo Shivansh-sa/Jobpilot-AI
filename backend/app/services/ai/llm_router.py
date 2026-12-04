@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Type, TypeVar
@@ -14,21 +15,63 @@ StructuredGenerator = Callable[[str, str, Type[T], float | None], Awaitable[T]]
 _MIN_REQUEST_INTERVAL_SECONDS = 4.0
 _MAX_ATTEMPTS = 3
 _REQUEST_TIMEOUT_SECONDS = 90.0
+_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+_OPENROUTER_FALLBACK_MODELS = (
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "google/gemma-3-27b-it:free",
+)
 _rate_limit_lock = asyncio.Lock()
 _last_request_at: float | None = None
+
+
+def _exception_chain(error: BaseException | None) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
 
 
 def _describe_exception(error: BaseException | None) -> str:
     if error is None:
         return "not attempted"
-    descriptions: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        descriptions.append(f"{type(current).__name__}: {current}")
-        current = current.__cause__
+    descriptions = [
+        f"{type(current).__name__}: {current}"
+        for current in _exception_chain(error)
+    ]
     return " | caused by: ".join(descriptions)
+
+
+def _exception_status(error: BaseException) -> int | None:
+    for current in _exception_chain(error):
+        for attribute in ("status_code", "code"):
+            value = getattr(current, attribute, None)
+            if isinstance(value, int):
+                return value
+            if isinstance(value, str) and value.isdigit():
+                return int(value)
+    return None
+
+
+def _is_gemini_quota_error(error: Exception) -> bool:
+    for current in _exception_chain(error):
+        if _exception_status(current) == 429:
+            return True
+        if "RESOURCE_EXHAUSTED" in str(current).upper():
+            return True
+    return False
+
+
+def _is_openrouter_fallback_error(error: Exception) -> bool:
+    for current in _exception_chain(error):
+        if _exception_status(current) in {404, 429}:
+            return True
+        if re.search(r"\b(?:404|429)\b", str(current)):
+            return True
+    return False
 
 
 def _strip_unsupported_schema_keys(node: Any) -> None:
@@ -67,6 +110,7 @@ async def _generate_with_gemini(
     system_instruction: str,
     response_model: Type[T],
     temperature: float | None = None,
+    model: str | None = None,
 ) -> T:
     from google import genai
     from google.genai import types
@@ -74,7 +118,7 @@ async def _generate_with_gemini(
     client = genai.Client(api_key=settings.GEMINI_API_KEY)
     response = await asyncio.wait_for(
         client.aio.models.generate_content(
-            model=settings.GEMINI_MODEL,
+            model=model or settings.GEMINI_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
@@ -95,6 +139,7 @@ async def _generate_with_openrouter(
     system_instruction: str,
     response_model: Type[T],
     temperature: float | None = None,
+    model: str | None = None,
 ) -> T:
     from openai import AsyncOpenAI
 
@@ -107,7 +152,7 @@ async def _generate_with_openrouter(
         if temperature is not None:
             completion_options["temperature"] = temperature
         response = await client.chat.completions.create(
-            model=settings.OPENROUTER_MODEL,
+            model=model or settings.OPENROUTER_MODEL,
             messages=[
                 {"role": "system", "content": system_instruction},
                 {"role": "user", "content": prompt},
@@ -128,6 +173,7 @@ async def _retry_provider(
     system_instruction: str,
     response_model: Type[T],
     temperature: float | None,
+    should_retry: Callable[[Exception], bool] | None = None,
 ) -> T:
     last_error: Exception | None = None
     for attempt in range(_MAX_ATTEMPTS):
@@ -138,12 +184,52 @@ async def _retry_provider(
             )
         except Exception as exc:
             last_error = exc
-            if attempt < _MAX_ATTEMPTS - 1:
-                await _exponential_backoff(attempt)
+            if (
+                attempt >= _MAX_ATTEMPTS - 1
+                or (should_retry is not None and not should_retry(exc))
+            ):
+                break
+            await _exponential_backoff(attempt)
     raise RuntimeError(
-        f"{provider_name} failed after {_MAX_ATTEMPTS} attempts: "
+        f"{provider_name} failed after {attempt + 1} attempts: "
         f"{_describe_exception(last_error)}"
     ) from last_error
+
+
+def _gemini_generator(model: str) -> StructuredGenerator[T]:
+    async def generate(
+        prompt: str,
+        system_instruction: str,
+        response_model: Type[T],
+        temperature: float | None,
+    ) -> T:
+        return await _generate_with_gemini(
+            prompt,
+            system_instruction,
+            response_model,
+            temperature,
+            model,
+        )
+
+    return generate
+
+
+def _openrouter_generator(model: str) -> StructuredGenerator[T]:
+    async def generate(
+        prompt: str,
+        system_instruction: str,
+        response_model: Type[T],
+        temperature: float | None,
+    ) -> T:
+        return await _generate_with_openrouter(
+            prompt,
+            system_instruction,
+            response_model,
+            temperature,
+            model,
+        )
+
+    return generate
 
 
 async def generate_structured(
@@ -153,45 +239,93 @@ async def generate_structured(
     temperature: float | None = None,
 ) -> T:
     """Generate and validate structured output, falling back from Gemini."""
-    gemini_error: Exception | None = None
+    gemini_errors: list[tuple[str, Exception]] = []
     if settings.GEMINI_API_KEY:
         try:
             return await _retry_provider(
-                "Gemini",
-                _generate_with_gemini,
+                f"Gemini ({settings.GEMINI_MODEL})",
+                _gemini_generator(settings.GEMINI_MODEL),
                 prompt,
                 system_instruction,
                 response_model,
                 temperature,
+                should_retry=lambda error: not _is_gemini_quota_error(error),
             )
         except Exception as exc:
-            gemini_error = exc
+            gemini_errors.append((settings.GEMINI_MODEL, exc))
+
+        if _is_gemini_quota_error(gemini_errors[0][1]):
+            attempted_models = {settings.GEMINI_MODEL}
+            for model in _GEMINI_FALLBACK_MODELS:
+                if model in attempted_models:
+                    continue
+                attempted_models.add(model)
+                try:
+                    return await _retry_provider(
+                        f"Gemini ({model})",
+                        _gemini_generator(model),
+                        prompt,
+                        system_instruction,
+                        response_model,
+                        temperature,
+                        should_retry=lambda error: not _is_gemini_quota_error(error),
+                    )
+                except Exception as exc:
+                    gemini_errors.append((model, exc))
 
     if not settings.OPENROUTER_API_KEY:
-        if gemini_error is not None:
+        if gemini_errors:
+            failures = "; ".join(
+                f"{model}: {_describe_exception(error)}"
+                for model, error in gemini_errors
+            )
             raise RuntimeError(
-                "Gemini failed and OpenRouter is not configured. "
-                f"Gemini: {_describe_exception(gemini_error)}"
-            ) from gemini_error
+                "Gemini models failed and OpenRouter is not configured. "
+                f"Gemini: {failures}"
+            ) from gemini_errors[-1][1]
         raise RuntimeError("Neither Gemini nor OpenRouter is configured")
 
-    try:
-        return await _retry_provider(
-            "OpenRouter",
-            _generate_with_openrouter,
-            prompt,
-            system_instruction,
-            response_model,
-            temperature,
+    openrouter_models = list(
+        dict.fromkeys(
+            model.strip()
+            for model in (
+                settings.OPENROUTER_MODEL,
+                *_OPENROUTER_FALLBACK_MODELS,
+            )
+            if model.strip()
         )
-    except Exception as openrouter_error:
-        if gemini_error is not None:
-            raise RuntimeError(
-                "Both Gemini and OpenRouter structured generation failed. "
-                f"Gemini: {_describe_exception(gemini_error)}. "
-                f"OpenRouter: {_describe_exception(openrouter_error)}"
-            ) from openrouter_error
+    )
+    openrouter_errors: list[tuple[str, Exception]] = []
+    for model in openrouter_models:
+        try:
+            return await _retry_provider(
+                f"OpenRouter ({model})",
+                _openrouter_generator(model),
+                prompt,
+                system_instruction,
+                response_model,
+                temperature,
+                should_retry=lambda error: not _is_openrouter_fallback_error(error),
+            )
+        except Exception as exc:
+            openrouter_errors.append((model, exc))
+            if not _is_openrouter_fallback_error(exc):
+                break
+
+    openrouter_failures = "; ".join(
+        f"{model}: {_describe_exception(error)}"
+        for model, error in openrouter_errors
+    )
+    if gemini_errors:
+        gemini_failures = "; ".join(
+            f"{model}: {_describe_exception(error)}"
+            for model, error in gemini_errors
+        )
         raise RuntimeError(
-            "OpenRouter structured generation failed. "
-            f"OpenRouter: {_describe_exception(openrouter_error)}"
-        ) from openrouter_error
+            "Gemini and OpenRouter structured generation failed. "
+            f"Gemini: {gemini_failures}. "
+            f"OpenRouter: {openrouter_failures}"
+        ) from openrouter_errors[-1][1]
+    raise RuntimeError(
+        f"OpenRouter structured generation failed. OpenRouter: {openrouter_failures}"
+    ) from openrouter_errors[-1][1]

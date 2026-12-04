@@ -31,6 +31,10 @@ export interface Job {
   match_score: number | null
   match_tier: 'Strong' | 'Moderate' | 'Weak' | 'Ineligible' | null
   is_eligible: boolean | null
+  is_entry_level: boolean
+  is_fresher: boolean
+  region: 'Lucknow' | 'India Remote' | 'Worldwide Remote' | 'Other'
+  role_category: 'Software Developer' | 'Python / Backend' | 'Full Stack' | 'AI / ML' | 'Other'
   ineligibility_reasons: string[]
   matched_skills: string[]
   missing_skills: string[]
@@ -46,10 +50,50 @@ export interface Application {
   status: string
   resume_version_path: string | null
   cover_letter_text: string | null
+  application_method: string | null
+  apply_url: string | null
+  channel: string | null
   confirmation_reference: string | null
   applied_at: string | null
   follow_up_date: string | null
   notes: string | null
+}
+
+export interface DailyLogItem {
+  id: string
+  job_title: string
+  company: string
+  match_score: number
+  channel: string
+  status: string
+  apply_url: string | null
+  applied_at: string
+}
+
+export interface DailyLogGroup {
+  date: string
+  count: number
+  items: DailyLogItem[]
+}
+
+export interface DailyLogResponse {
+  timezone: string
+  today: string
+  total: number
+  groups: DailyLogGroup[]
+}
+
+export interface BrowserApplyResponse {
+  application: Application
+  status: 'submitted' | 'needs_human_input' | 'error'
+  channel: string | null
+  reason: string | null
+  screenshot_path: string | null
+}
+
+export interface BrowserApplyBatchResponse {
+  total: number
+  items: BrowserApplyResponse[]
 }
 
 export interface Profile {

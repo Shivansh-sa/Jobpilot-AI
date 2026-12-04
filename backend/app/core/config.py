@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.1-flash-lite"
     OPENROUTER_API_KEY: str = ""
-    OPENROUTER_MODEL: str = "google/gemma-4-31b-it:free"
+    OPENROUTER_MODEL: str = "openrouter/free"
 
     ADMIN_USERNAME: str = "admin"
     ADMIN_PASSWORD: str = "admin"
@@ -44,6 +44,31 @@ class Settings(BaseSettings):
 
     DISCOVERY_HTTP_TIMEOUT_SECONDS: float = 20.0
     DISCOVERY_USER_AGENT: str = "JobPilotAI/0.1"
+
+    AUTO_ANALYZE_ENABLED: bool = True
+    AUTO_ANALYZE_INTERVAL_SECONDS: float = 120.0
+    AUTO_ANALYZE_BATCH_SIZE: int = 1
+    AUTO_ANALYZE_CONCURRENCY: int = 2
+    MANUAL_ANALYZE_CONCURRENCY: int = 5
+
+    AUTO_APPLY_ENABLED: bool = False
+    AUTO_APPLY_MIN_SCORE: int = 75
+    PLAYWRIGHT_HEADLESS: bool = False
+    PLAYWRIGHT_AUTO_SUBMIT: bool = True
+    PLAYWRIGHT_CDP_URL: str = "http://127.0.0.1:9222"
+    PLAYWRIGHT_PREFER_EXISTING_CHROME: bool = True
+
+    APPLICATION_FROM_EMAIL: str = ""
+    APPLICATION_EMAIL_TO: str = ""
+    RESEND_API_KEY: str = ""
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_USE_TLS: bool = True
+    SMTP_TIMEOUT_SECONDS: float = 30.0
+
+    APPLIED_LOG_TIMEZONE: str = "Asia/Kolkata"
 
     model_config = SettingsConfigDict(
         env_file=str(BACKEND_DIR / ".env"),

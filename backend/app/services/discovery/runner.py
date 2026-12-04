@@ -2,18 +2,26 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote_plus
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.db.models import Job
+from app.db.models import Job, MasterProfile
+from app.schemas.profile import Profile
 from app.services.discovery.ats_feeds import (
+    ArbeitnowAdapter,
     GreenhouseAdapter,
+    HimalayasAdapter,
+    JobicyAdapter,
     LeverAdapter,
+    RemotiveAdapter,
     RemoteOKAdapter,
+    TargetedRssAdapter,
+    TheMuseAdapter,
     WeWorkRemotelyAdapter,
 )
 from app.services.discovery.base import JobSourceAdapter, NormalizedJob
@@ -55,6 +63,72 @@ def load_company_boards(
     return payload
 
 
+TARGETED_JOB_QUERIES: tuple[dict, ...] = (
+    {
+        "query": '"software developer" OR "python developer" fresher lucknow',
+        "location": "Lucknow, India",
+        "remote": False,
+        "indeed_location": "Lucknow, Uttar Pradesh",
+    },
+    {
+        "query": '"software engineer intern" OR "backend developer" remote india',
+        "location": "India Remote",
+        "remote": True,
+        "indeed_location": "India",
+    },
+    {
+        "query": '"ai ml intern" OR "full stack developer" fresher remote india',
+        "location": "India Remote",
+        "remote": True,
+        "indeed_location": "India",
+    },
+)
+
+
+def build_targeted_rss_feeds() -> list[dict]:
+    feeds: list[dict] = []
+    for entry in TARGETED_JOB_QUERIES:
+        query = quote_plus(entry["query"])
+        location = entry["location"]
+        remote = entry["remote"]
+        feeds.extend(
+            [
+                {
+                    "url": (
+                        "https://news.google.com/rss/search"
+                        f"?q={query}&hl=en-IN&gl=IN&ceid=IN:en"
+                    ),
+                    "source": "google_news_jobs",
+                    "company": "Google News",
+                    "location": location,
+                    "remote": remote,
+                },
+                {
+                    "url": (
+                        "https://www.bing.com/news/search"
+                        f"?q={query}&format=rss&setlang=en-IN&cc=IN"
+                    ),
+                    "source": "bing_jobs",
+                    "company": "Bing News",
+                    "location": location,
+                    "remote": remote,
+                },
+                {
+                    "url": (
+                        "https://in.indeed.com/rss"
+                        f"?q={query}&l={quote_plus(entry['indeed_location'])}"
+                        "&sort=date"
+                    ),
+                    "source": "indeed_rss",
+                    "company": "Indeed",
+                    "location": location,
+                    "remote": remote,
+                },
+            ]
+        )
+    return feeds
+
+
 def build_adapters(
     client: httpx.AsyncClient,
     include_gmail: bool = True,
@@ -87,6 +161,15 @@ def build_adapters(
 
     adapters.append(RemoteOKAdapter(client=client))
     adapters.append(WeWorkRemotelyAdapter(client=client))
+    adapters.append(ArbeitnowAdapter(client=client))
+    adapters.append(TheMuseAdapter(client=client))
+    adapters.append(RemotiveAdapter(category="software-dev", client=client))
+    adapters.append(RemotiveAdapter(category="data", client=client))
+    adapters.append(JobicyAdapter(client=client))
+    adapters.append(HimalayasAdapter(client=client))
+    adapters.append(
+        TargetedRssAdapter(feeds=build_targeted_rss_feeds(), client=client)
+    )
 
     if include_gmail:
         gmail_client = GmailClient(client=client)
@@ -121,6 +204,21 @@ def _job_from_normalized(job: NormalizedJob) -> Job:
     )
 
 
+async def load_active_profile(session: AsyncSession) -> Optional[Profile]:
+    active_profile = await session.scalar(
+        select(MasterProfile)
+        .where(MasterProfile.is_active.is_(True))
+        .order_by(MasterProfile.created_at.desc())
+        .limit(1)
+    )
+    if active_profile is None:
+        return None
+    try:
+        return Profile.model_validate(active_profile.parsed_json)
+    except ValidationError:
+        return None
+
+
 async def run_discovery(
     session: AsyncSession,
     *,
@@ -136,6 +234,7 @@ async def run_discovery(
     )
 
     try:
+        candidate = await load_active_profile(session)
         adapters = build_adapters(
             http_client,
             include_gmail=include_gmail,
@@ -161,7 +260,7 @@ async def run_discovery(
             fetched += len(result)
             for job in result:
                 enriched = enrich_job(job)
-                prefilter = prefilter_job(enriched)
+                prefilter = prefilter_job(enriched, profile=candidate)
                 if not prefilter.is_eligible:
                     filtered_out += 1
                     for reason in prefilter.reasons:

@@ -16,9 +16,14 @@ from app.db.session import create_db_engine, get_db
 from app.main import app
 from app.services.discovery import runner as discovery_runner
 from app.services.discovery.ats_feeds import (
+    ArbeitnowAdapter,
     GreenhouseAdapter,
+    JobicyAdapter,
     LeverAdapter,
+    RemotiveAdapter,
     RemoteOKAdapter,
+    TargetedRssAdapter,
+    TheMuseAdapter,
     WeWorkRemotelyAdapter,
 )
 from app.services.discovery.base import JobSourceAdapter, NormalizedJob
@@ -30,11 +35,27 @@ from app.services.discovery.deduplicator import (
     infer_experience_min_years,
     prefilter_job,
 )
+from app.services.discovery.relevance import (
+    classify_region,
+    classify_role_category,
+    is_article_title,
+    is_entry_level,
+    is_fresher,
+    is_location_outside_india,
+    is_senior_title,
+    requires_excess_experience,
+)
+from app.services.discovery.filters import (
+    fresher_condition,
+    region_condition,
+    role_category_condition,
+)
 from app.services.discovery.gmail_alerts import (
     GmailAlertsAdapter,
     clean_url,
     parse_alert_email,
 )
+from app.services.discovery.maintenance import cleanup_irrelevant_jobs
 from app.services.discovery.runner import (
     DiscoveryResult,
     load_company_boards,
@@ -219,6 +240,23 @@ def test_prefilter_rejects_non_remote() -> None:
     assert "Non-remote/onsite-only role" in result.reasons
 
 
+def test_prefilter_allows_onsite_role_in_india() -> None:
+    job = make_job(
+        is_remote=False,
+        location_raw="Lucknow, India",
+        description_clean="Onsite role. Build Python APIs with FastAPI.",
+    )
+    result = prefilter_job(job)
+    assert result.is_eligible is True
+    assert result.reasons == []
+
+
+def test_location_helpers_classify_india_and_foreign() -> None:
+    assert is_location_outside_india("Lucknow, India", "Onsite role.") is False
+    assert is_location_outside_india("New York, USA", "Onsite role.") is True
+    assert is_location_outside_india("", "Remote anywhere.") is False
+
+
 def test_prefilter_rejects_country_blocks() -> None:
     us_only = make_job(description_clean="Remote. US Citizens Only.")
     us_result = prefilter_job(us_only)
@@ -249,6 +287,183 @@ def test_prefilter_accepts_eligible_remote_job() -> None:
     result = prefilter_job(job)
     assert result.is_eligible is True
     assert result.reasons == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Senior Python Engineer",
+        "Sr. Backend Developer",
+        "Staff Software Engineer",
+        "Principal AI Engineer",
+        "Lead Data Engineer",
+        "Engineering Manager",
+        "Director of Engineering",
+        "Head of Platform",
+        "VP Engineering",
+        "Software Architect",
+        "Software Engineer III",
+        "Data Engineer IV",
+    ],
+)
+def test_senior_and_leadership_titles_are_rejected(title: str) -> None:
+    assert is_senior_title(title) is True
+    result = prefilter_job(
+        make_job(
+            job_title=title,
+            description_clean="Remote role with Python and FastAPI.",
+        )
+    )
+    assert result.is_eligible is False
+    assert any("Senior/leadership" in reason for reason in result.reasons)
+
+
+def test_explicit_senior_experience_requirements_are_rejected() -> None:
+    for requirement in (
+        "3+ years",
+        "4+ years",
+        "5+ years",
+        "6+ years",
+        "7+ years",
+        "8+ years",
+    ):
+        assert requires_excess_experience(requirement) is True
+        result = prefilter_job(
+            make_job(
+                description_clean=(
+                    f"Remote Python backend role. Requires {requirement} of "
+                    "professional experience."
+                )
+            )
+        )
+        assert result.is_eligible is False
+        assert any("years experience" in reason for reason in result.reasons)
+
+
+def test_unrelated_non_tech_roles_are_rejected() -> None:
+    for title, description in (
+        ("Medical Sales Executive", "Sell medical devices to hospitals."),
+        ("AV Operations Technician", "Set up audio visual equipment."),
+        ("HR Generalist", "Manage payroll and employee relations."),
+        ("Finance Analyst", "Prepare monthly accounting reports."),
+    ):
+        result = prefilter_job(
+            make_job(job_title=title, description_clean=description)
+        )
+        assert result.is_eligible is False
+        assert any(
+            "Unrelated" in reason for reason in result.reasons
+        )
+
+
+def test_genuine_job_validation_rejects_missing_details() -> None:
+    missing_company = prefilter_job(make_job(company_name=""))
+    assert missing_company.is_eligible is False
+    assert "Missing company name" in missing_company.reasons
+
+    unpaid = prefilter_job(
+        make_job(
+            description_clean="Remote Python internship. Unpaid position."
+        )
+    )
+    assert unpaid.is_eligible is False
+    assert any("Unpaid" in reason for reason in unpaid.reasons)
+
+
+def test_fresher_and_intern_roles_are_tagged_entry_level() -> None:
+    assert is_entry_level(
+        "Python Developer Intern",
+        "Remote internship. 0-1 years of experience.",
+    )
+    assert is_entry_level(
+        "Junior Backend Developer",
+        "Remote role for freshers and recent graduates.",
+    )
+    assert is_entry_level(
+        "Python Developer",
+        "Remote role. 0-2 years of experience.",
+        2.0,
+    )
+    assert not is_entry_level("Senior Python Developer", "Remote.", 8.0)
+
+    result = prefilter_job(
+        make_job(
+            job_title="Python Developer Intern",
+            description_clean="Remote internship. 0-1 years of experience.",
+        )
+    )
+    assert result.is_eligible is True
+
+
+def test_is_fresher_accepts_entry_level_roles() -> None:
+    assert is_fresher(
+        "Python Developer", "Entry level role for freshers.", None
+    )
+    assert is_fresher(
+        "Software Engineer Intern", "Remote internship.", None
+    )
+    assert is_fresher("Backend Developer", "Build APIs.", 1.0)
+    assert not is_fresher("Senior Backend Developer", "Build APIs.", 5.0)
+
+
+def test_article_titles_are_rejected() -> None:
+    assert is_article_title("Full Stack Developer Salary in India")
+    assert is_article_title("How to become a Python developer")
+    assert is_article_title("Top 10 AI/ML courses")
+    assert is_article_title("Careers at Sierra: Build the future of AI agents")
+    assert not is_article_title("Junior Python Developer")
+
+
+def test_region_classification() -> None:
+    assert (
+        classify_region("Lucknow, India", "Python Developer", "", False)
+        == "Lucknow"
+    )
+    assert (
+        classify_region("India", "Python Developer", "", True)
+        == "India Remote"
+    )
+    assert (
+        classify_region("Worldwide", "Python Developer", "", True)
+        == "Worldwide Remote"
+    )
+    assert (
+        classify_region("Anywhere", "Python Developer", "", True)
+        == "Worldwide Remote"
+    )
+    assert (
+        classify_region("New York, USA", "Python Developer", "", True)
+        == "Other"
+    )
+
+
+def test_role_category_classification() -> None:
+    assert (
+        classify_role_category("Full Stack Developer", "React and FastAPI")
+        == "Full Stack"
+    )
+    assert (
+        classify_role_category("Python Backend Engineer", "Build APIs")
+        == "Python / Backend"
+    )
+    assert (
+        classify_role_category("AI/ML Engineer", "Train models")
+        == "AI / ML"
+    )
+    assert (
+        classify_role_category("Software Developer", "Build applications")
+        == "Software Developer"
+    )
+
+
+def test_filter_helpers_build_conditions() -> None:
+    assert region_condition("Lucknow") is not None
+    assert region_condition("India Remote") is not None
+    assert region_condition("Worldwide Remote") is not None
+    assert region_condition("All Regions") is None
+    assert role_category_condition("Full Stack") is not None
+    assert role_category_condition("All Roles") is None
+    assert fresher_condition() is not None
 
 
 def test_deduplicate_jobs_by_fingerprint_and_url() -> None:
@@ -438,6 +653,235 @@ async def test_remoteok_adapter_parses_jobs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_arbeitnow_adapter_parses_jobs() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.arbeitnow.com"
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "slug": "junior-python-remote",
+                        "company_name": "Arbeit Co",
+                        "title": "Junior Python Developer",
+                        "description": "<p>Remote role. 1+ years of experience.</p>",
+                        "remote": True,
+                        "url": "https://arbeitnow.com/jobs/1",
+                        "tags": ["python", "fastapi"],
+                        "job_types": ["full-time"],
+                        "location": "Berlin",
+                        "created_at": 1767227045,
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = await ArbeitnowAdapter(client=client).fetch_jobs()
+
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.source == "arbeitnow"
+    assert job.external_id == "junior-python-remote"
+    assert job.company_name == "Arbeit Co"
+    assert job.job_title == "Junior Python Developer"
+    assert job.job_url == "https://arbeitnow.com/jobs/1"
+    assert job.is_remote is True
+    assert job.experience_min_years == 1.0
+
+
+@pytest.mark.asyncio
+async def test_themuse_adapter_parses_jobs() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.themuse.com"
+        assert request.url.params.get("category") == "Software Engineering"
+        assert request.url.params.get_list("level") == [
+            "Entry Level",
+            "Internship",
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": 42,
+                        "name": "Software Engineer Intern",
+                        "company": {"name": "Muse Labs"},
+                        "locations": [{"name": "Flexible / Remote"}],
+                        "contents": "<p>Remote internship. 0 years.</p>",
+                        "categories": [{"name": "Software Engineering"}],
+                        "levels": [{"name": "Internship"}],
+                        "refs": {
+                            "landing_page": "https://themuse.com/jobs/42"
+                        },
+                        "publication_date": "2026-01-02T03:04:05Z",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = await TheMuseAdapter(client=client).fetch_jobs()
+
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.source == "themuse"
+    assert job.external_id == "42"
+    assert job.company_name == "Muse Labs"
+    assert job.job_title == "Software Engineer Intern"
+    assert job.is_remote is True
+
+
+@pytest.mark.asyncio
+async def test_targeted_rss_adapter_parses_feeds() -> None:
+    rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Jobs</title><item>
+    <title>Junior Python Developer - Acme</title>
+    <link>https://example.com/jobs/1</link>
+    <description><![CDATA[<p>Remote India. 1+ years of experience.</p>]]></description>
+    <pubDate>Fri, 02 Jan 2026 03:04:05 GMT</pubDate>
+    </item><item>
+    <title>Full Stack Developer Salary in India - TalentSprint</title>
+    <link>https://example.com/news/2</link>
+    <description><![CDATA[<p>Salary report.</p>]]></description>
+    </item></channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=rss)
+
+    feeds = [
+        {
+            "url": "https://news.google.com/rss/search?q=python",
+            "source": "google_news_jobs",
+            "company": "Google News",
+            "location": "India Remote",
+            "remote": True,
+        }
+    ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = await TargetedRssAdapter(
+            feeds=feeds, client=client
+        ).fetch_jobs()
+
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.source == "google_news_jobs"
+    assert job.company_name == "Acme"
+    assert job.job_title == "Junior Python Developer"
+    assert job.job_url == "https://example.com/jobs/1"
+    assert job.location_raw == "India Remote"
+    assert job.is_remote is True
+    assert job.experience_min_years == 1.0
+
+
+@pytest.mark.asyncio
+async def test_remotive_adapter_parses_jobs() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "remotive.com"
+        assert request.url.path == "/api/remote-jobs"
+        assert request.url.params.get("category") == "software-dev"
+        return httpx.Response(
+            200,
+            json={
+                "jobs": [
+                    {
+                        "id": 9001,
+                        "url": "https://remotive.com/remote-jobs/9001",
+                        "title": "Junior Python Backend Developer",
+                        "company_name": "RemoteCo",
+                        "category": "Software Development",
+                        "tags": ["python", "fastapi"],
+                        "job_type": "full_time",
+                        "publication_date": "2026-01-02T03:04:05Z",
+                        "candidate_required_location": "India",
+                        "salary": "INR 20,000 - 25,000",
+                        "description": (
+                            "<p>Remote internship-friendly role. "
+                            "0-2 years of experience.</p>"
+                        ),
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = await RemotiveAdapter(client=client).fetch_jobs()
+
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.source == "remotive"
+    assert job.external_id == "9001"
+    assert job.company_name == "RemoteCo"
+    assert job.job_title == "Junior Python Backend Developer"
+    assert job.job_url == "https://remotive.com/remote-jobs/9001"
+    assert job.location_raw == "India"
+    assert job.is_remote is True
+    assert job.salary_min == 20000
+    assert job.posted_at == datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    assert job.description_clean.startswith("Remote internship-friendly")
+
+
+@pytest.mark.asyncio
+async def test_jobicy_adapter_parses_jobs() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "jobicy.com"
+        assert request.url.path == "/api/v2/remote-jobs"
+        assert request.url.params.get("count") == "50"
+        return httpx.Response(
+            200,
+            json={
+                "jobs": [
+                    {
+                        "id": 12345,
+                        "url": "https://jobicy.com/jobs/12345",
+                        "jobTitle": "AI/ML Engineer",
+                        "companyName": "Jobicy Labs",
+                        "jobGeo": ["Anywhere", "APAC"],
+                        "jobIndustry": ["Software"],
+                        "jobLevel": ["Junior"],
+                        "jobType": ["full-time"],
+                        "pubDate": "2026-01-02T03:04:05Z",
+                        "annualSalaryMin": "50000",
+                        "annualSalaryMax": "70000",
+                        "salaryCurrency": "USD",
+                        "jobDescription": (
+                            "<p>Remote role. 1+ years of experience.</p>"
+                        ),
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        jobs = await JobicyAdapter(client=client).fetch_jobs()
+
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert job.source == "jobicy"
+    assert job.external_id == "12345"
+    assert job.company_name == "Jobicy Labs"
+    assert job.job_title == "AI/ML Engineer"
+    assert job.job_url == "https://jobicy.com/jobs/12345"
+    assert job.location_raw == "Anywhere, APAC"
+    assert job.is_remote is True
+    assert job.salary_min == 50000
+    assert job.salary_max == 70000
+    assert job.salary_currency == "USD"
+    assert job.experience_min_years == 1.0
+
+
+@pytest.mark.asyncio
 async def test_wwr_adapter_parses_rss() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "weworkremotely.com"
@@ -611,6 +1055,47 @@ async def db_session():
 
 
 @pytest.mark.asyncio
+async def test_cleanup_removes_unanalyzed_irrelevant_jobs(
+    db_session: AsyncSession,
+) -> None:
+    relevant = Job(
+        fingerprint="r" * 64,
+        source="test",
+        company_name="Acme AI",
+        job_title="Python Backend Developer",
+        job_url="https://example.com/jobs/relevant",
+        is_remote=True,
+        description_clean="Remote Python backend role.",
+    )
+    unrelated = Job(
+        fingerprint="u" * 64,
+        source="test",
+        company_name="MedCo",
+        job_title="Medical Sales Executive",
+        job_url="https://example.com/jobs/unrelated",
+        is_remote=True,
+        description_clean="Sell medical devices to hospitals.",
+    )
+    senior = Job(
+        fingerprint="s" * 64,
+        source="test",
+        company_name="BigCo",
+        job_title="Senior Python Engineer",
+        job_url="https://example.com/jobs/senior",
+        is_remote=True,
+        description_clean="Remote Python role.",
+    )
+    db_session.add_all([relevant, unrelated, senior])
+    await db_session.commit()
+
+    removed = await cleanup_irrelevant_jobs(db_session)
+
+    assert removed == 2
+    remaining = (await db_session.scalars(select(Job))).all()
+    assert [job.id for job in remaining] == [relevant.id]
+
+
+@pytest.mark.asyncio
 async def test_runner_filters_dedupes_and_persists(
     db_session: AsyncSession, monkeypatch
 ) -> None:
@@ -670,16 +1155,29 @@ async def test_jobs_api_list_and_discover(monkeypatch) -> None:
     )
 
     async with session_factory() as setup_session:
-        setup_session.add(
-            Job(
-                fingerprint="a" * 64,
-                source="greenhouse",
-                company_name="Acme AI",
-                job_title="Python Backend Developer",
-                job_url="https://example.com/jobs/1",
-                is_remote=True,
-                description_clean="Remote Python role",
-            )
+        setup_session.add_all(
+            [
+                Job(
+                    fingerprint="a" * 64,
+                    source="greenhouse",
+                    company_name="Acme AI",
+                    job_title="Python Backend Developer",
+                    job_url="https://example.com/jobs/1",
+                    location_raw="India",
+                    is_remote=True,
+                    description_clean="Remote Python role",
+                ),
+                Job(
+                    fingerprint="b" * 64,
+                    source="weworkremotely",
+                    company_name="Beta Labs",
+                    job_title="Full Stack Developer",
+                    job_url="https://example.com/jobs/2",
+                    location_raw="Worldwide",
+                    is_remote=True,
+                    description_clean="Entry level remote role. 0-1 years.",
+                ),
+            ]
         )
         await setup_session.commit()
 
@@ -722,6 +1220,53 @@ async def test_jobs_api_list_and_discover(monkeypatch) -> None:
             body = listed.json()
             assert body["total"] == 1
             assert body["items"][0]["company_name"] == "Acme AI"
+            assert body["items"][0]["region"] == "India Remote"
+            assert body["items"][0]["role_category"] == "Python / Backend"
+
+            india_remote = await client.get(
+                "/api/v1/jobs",
+                params={"region": "India Remote"},
+                headers=headers,
+            )
+            assert india_remote.json()["total"] == 1
+            assert (
+                india_remote.json()["items"][0]["company_name"] == "Acme AI"
+            )
+
+            worldwide = await client.get(
+                "/api/v1/jobs",
+                params={"region": "Worldwide Remote"},
+                headers=headers,
+            )
+            assert worldwide.json()["total"] == 1
+            assert (
+                worldwide.json()["items"][0]["company_name"] == "Beta Labs"
+            )
+
+            full_stack = await client.get(
+                "/api/v1/jobs",
+                params={"role_category": "Full Stack"},
+                headers=headers,
+            )
+            assert full_stack.json()["total"] == 1
+            assert (
+                full_stack.json()["items"][0]["company_name"] == "Beta Labs"
+            )
+
+            fresher = await client.get(
+                "/api/v1/jobs",
+                params={"fresher_only": "true"},
+                headers=headers,
+            )
+            assert fresher.json()["total"] == 1
+            assert fresher.json()["items"][0]["is_fresher"] is True
+
+            eligible = await client.get(
+                "/api/v1/jobs",
+                params={"eligible_only": "true"},
+                headers=headers,
+            )
+            assert eligible.json()["total"] == 0
 
             discover_unauthorized = await client.post(
                 "/api/v1/jobs/discover"
@@ -743,3 +1288,5 @@ async def test_jobs_api_list_and_discover(monkeypatch) -> None:
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+

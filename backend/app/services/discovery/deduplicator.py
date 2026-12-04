@@ -9,6 +9,11 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel
 
 from app.services.discovery.base import NormalizedJob
+from app.services.discovery.relevance import (
+    build_relevance_keywords,
+    evaluate_relevance,
+    is_location_outside_india,
+)
 
 REMOTE_PATTERN = re.compile(
     r"\b(?:remote|work\s+from\s+home|wfh|anywhere|distributed)\b", re.IGNORECASE
@@ -188,7 +193,7 @@ def enrich_job(job: NormalizedJob) -> NormalizedJob:
     return job.model_copy(update=updates) if updates else job
 
 
-def prefilter_job(job: NormalizedJob) -> PreFilterResult:
+def prefilter_job(job: NormalizedJob, profile=None) -> PreFilterResult:
     enriched = enrich_job(job)
     text = " ".join(
         value
@@ -200,17 +205,24 @@ def prefilter_job(job: NormalizedJob) -> PreFilterResult:
         )
         if value
     )
-    reasons: list[str] = []
+    description = enriched.description_clean or enriched.description_raw
+    keywords = build_relevance_keywords(
+        getattr(profile, "target_roles", None),
+        getattr(profile, "skills", None),
+    )
+    reasons: list[str] = evaluate_relevance(
+        title=enriched.job_title,
+        company_name=enriched.company_name,
+        apply_url=enriched.apply_url,
+        job_url=enriched.job_url,
+        description=description,
+        experience_min_years=enriched.experience_min_years,
+        keywords=keywords,
+    )
 
-    if (
-        enriched.experience_min_years is not None
-        and enriched.experience_min_years > 2
+    if not enriched.is_remote and is_location_outside_india(
+        enriched.location_raw, description
     ):
-        reasons.append(
-            f"Requires >2 years experience ({enriched.experience_min_years:g}+)"
-        )
-
-    if is_onsite_only(text) or not enriched.is_remote:
         reasons.append("Non-remote/onsite-only role")
 
     country_block = detect_country_block(text)

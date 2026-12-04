@@ -1,4 +1,6 @@
-from contextlib import asynccontextmanager
+import asyncio
+import logging
+from contextlib import asynccontextmanager, suppress
 from collections.abc import AsyncGenerator
 
 from fastapi import FastAPI
@@ -14,15 +16,38 @@ from app.api.v1.profile import (
 )
 from app.api.v1.public_stats import router as public_stats_router
 from app.core.config import settings
-from app.db.session import dispose_db, init_db
+from app.db.session import AsyncSessionLocal, dispose_db, init_db
+from app.services.automation.browser_applier import close_human_sessions
+from app.services.ai.auto_analyzer import auto_analyze_worker
+from app.services.discovery.maintenance import cleanup_irrelevant_jobs
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
     await seed_master_profile()
-    yield
-    await dispose_db()
+    try:
+        async with AsyncSessionLocal() as session:
+            await cleanup_irrelevant_jobs(session)
+    except Exception:
+        logger.exception("Failed to clean up irrelevant jobs")
+
+    worker_task: asyncio.Task | None = None
+    if settings.AUTO_ANALYZE_ENABLED:
+        worker_task = asyncio.create_task(
+            auto_analyze_worker(), name="auto-analyze-worker"
+        )
+    try:
+        yield
+    finally:
+        if worker_task is not None:
+            worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
+        await close_human_sessions()
+        await dispose_db()
 
 app = FastAPI(
     title=settings.APP_NAME,
