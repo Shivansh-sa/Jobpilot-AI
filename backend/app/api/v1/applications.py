@@ -1,14 +1,15 @@
 import asyncio
+import logging
 import re
 import uuid
 from datetime import date, datetime, timezone, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -17,16 +18,23 @@ from app.core.config import settings
 from app.db.models import (
     Application,
     ApplicationStatus,
+    EmailStatus,
     Job,
     MasterProfile,
     MatchAnalysis,
+    OutreachEmail,
 )
 from app.db.session import get_db
-from app.schemas.ai_outputs import TailoredDocumentResult
+from app.schemas.ai_outputs import OutreachDraftResult, TailoredDocumentResult
 from app.schemas.profile import Profile
-from app.services.ai.doc_generator import generate_tailored_document
+from app.services.ai.doc_generator import (
+    generate_cold_email,
+    generate_tailored_document,
+)
 from app.services.application_dispatch import (
     ApplicationDispatchError,
+    ensure_application_documents,
+    send_email_message,
     send_application_email,
 )
 from app.services.automation.browser_applier import (
@@ -37,8 +45,21 @@ from app.services.documents.pdf_builder import (
     build_resume_pdf,
     resolve_resume_pdf_path,
 )
+from app.services.discovery.hr_email_finder import find_hr_email_for_job
+from app.services.outreach.reporting import (
+    application_sheet_entry,
+    applied_rows_csv,
+    get_application_hr_emails,
+    load_all_tracking_rows,
+    load_applied_rows,
+    local_day_bounds_utc,
+    push_application_to_google_sheet,
+    send_daily_summary_email,
+)
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_cold_mail_lock = asyncio.Lock()
 
 _POST_APPLICATION_STATES = {
     ApplicationStatus.APPLIED,
@@ -102,6 +123,7 @@ class DailyLogItem(BaseModel):
     match_score: int
     channel: str
     status: str
+    hr_email: Optional[str] = None
     apply_url: Optional[str] = None
     applied_at: datetime
 
@@ -130,6 +152,27 @@ class BrowserApplyResponse(BaseModel):
 class BrowserApplyBatchResponse(BaseModel):
     total: int
     items: list[BrowserApplyResponse]
+
+
+class ColdMailBatchItem(BaseModel):
+    application: ApplicationRead
+    status: str
+    hr_email: Optional[str] = None
+    reason: Optional[str] = None
+
+
+class ColdMailBatchResponse(BaseModel):
+    total: int
+    sent: int
+    skipped: int
+    items: list[ColdMailBatchItem]
+
+
+class DailySummaryEmailResponse(BaseModel):
+    status: str
+    recipient: str
+    date: date
+    count: int
 
 
 class ApplicationApproval(BaseModel):
@@ -198,6 +241,8 @@ def _application_channel(application: Application) -> str:
     method = (application.application_method or "").lower()
     if method == "browser_agent":
         return "browser_agent"
+    if method == "cold_email":
+        return "cold_email"
     if method in {"auto_email", "resend", "smtp", "dry_run"} or method.startswith(
         "auto"
     ):
@@ -253,6 +298,23 @@ def _to_application_read(
         applied_at=application.applied_at,
         follow_up_date=application.follow_up_date,
         notes=application.notes,
+    )
+
+
+async def _push_application_to_sheet(
+    session: AsyncSession,
+    application: Application,
+    hr_email: Optional[str] = None,
+) -> None:
+    if not settings.GOOGLE_SHEET_WEBHOOK_URL:
+        return
+    if hr_email is None:
+        hr_emails = await get_application_hr_emails(
+            session, [application.id], sent_only=True
+        )
+        hr_email = hr_emails.get(application.id)
+    await push_application_to_google_sheet(
+        application_sheet_entry(application, application.job, hr_email)
     )
 
 
@@ -318,6 +380,7 @@ async def _run_browser_apply(
         application.application_method = "browser_agent"
         application.applied_at = datetime.now(timezone.utc)
         await session.commit()
+        await _push_application_to_sheet(session, application)
     elif result.get("status") != "needs_human_input":
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -379,6 +442,11 @@ async def get_daily_log(
     ).all()
 
     today = _to_local(datetime.now(timezone.utc)).date()
+    hr_emails = await get_application_hr_emails(
+        session,
+        [application.id for application, _, _ in rows],
+        sent_only=True,
+    )
     grouped: dict[date, list[DailyLogItem]] = {today: []}
     for application, job, analysis in rows:
         if application.applied_at is None:
@@ -391,6 +459,7 @@ async def get_daily_log(
             match_score=analysis.match_score,
             channel=_application_channel(application),
             status=application.status.value,
+            hr_email=hr_emails.get(application.id),
             apply_url=_apply_url(job),
             applied_at=local_applied_at,
         )
@@ -405,6 +474,44 @@ async def get_daily_log(
         today=today,
         total=sum(group.count for group in groups),
         groups=groups,
+    )
+
+
+@router.post(
+    "/applications/daily-log/send-email",
+    response_model=DailySummaryEmailResponse,
+)
+async def email_daily_summary(
+    session: AsyncSession = Depends(get_db),
+    _: str = Depends(get_current_admin),
+) -> DailySummaryEmailResponse:
+    try:
+        result = await send_daily_summary_email(session)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except ApplicationDispatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+    return DailySummaryEmailResponse(status="sent", **result)
+
+
+@router.get("/applications/daily-log/export.csv")
+async def export_applied_jobs_csv(
+    session: AsyncSession = Depends(get_db),
+    _: str = Depends(get_current_admin),
+) -> Response:
+    rows = await load_all_tracking_rows(session)
+    return Response(
+        content=applied_rows_csv(rows),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="jobpilot-applied-jobs.csv"'
+        },
     )
 
 
@@ -455,6 +562,195 @@ async def auto_apply_batch(
         if result.status == "needs_human_input":
             break
     return BrowserApplyBatchResponse(total=len(results), items=results)
+
+
+@router.post(
+    "/applications/cold-mail-batch",
+    response_model=ColdMailBatchResponse,
+)
+async def cold_mail_batch(
+    limit: int = Query(default=5, ge=1, le=5),
+    session: AsyncSession = Depends(get_db),
+    _: str = Depends(get_current_admin),
+) -> ColdMailBatchResponse:
+    async with _cold_mail_lock:
+        today = _to_local(datetime.now(timezone.utc)).date()
+        start, end = local_day_bounds_utc(today)
+        already_sent = (
+            await session.scalar(
+                select(func.count())
+                .select_from(Application)
+                .where(
+                    Application.application_method == "cold_email",
+                    Application.applied_at >= start,
+                    Application.applied_at <= end,
+                )
+            )
+            or 0
+        )
+        remaining = max(settings.COLD_EMAIL_DAILY_LIMIT - already_sent, 0)
+        if remaining == 0:
+            return ColdMailBatchResponse(total=0, sent=0, skipped=0, items=[])
+
+        profile = await session.scalar(
+            select(MasterProfile)
+            .where(MasterProfile.is_active.is_(True))
+            .order_by(MasterProfile.created_at.desc())
+            .limit(1)
+        )
+        if profile is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No active master profile is available",
+            )
+        candidate = Profile.model_validate(profile.parsed_json)
+        applications = (
+            await session.scalars(
+                select(Application)
+                .join(MatchAnalysis, Application.analysis_id == MatchAnalysis.id)
+                .options(
+                    selectinload(Application.job),
+                    selectinload(Application.analysis),
+                )
+                .where(
+                    Application.status == ApplicationStatus.SHORTLISTED,
+                    MatchAnalysis.profile_id == profile.id,
+                )
+                .order_by(Application.updated_at.desc())
+                .limit(50)
+            )
+        ).all()
+        application_ids = [application.id for application in applications]
+        outreach_rows = (
+            await session.scalars(
+                select(OutreachEmail)
+                .where(
+                    OutreachEmail.application_id.in_(application_ids),
+                    OutreachEmail.hr_email.is_not(None),
+                )
+                .order_by(OutreachEmail.created_at.desc())
+            )
+        ).all() if application_ids else []
+        known_emails: dict[uuid.UUID, str] = {}
+        sent_application_ids: set[uuid.UUID] = set()
+        verification_sources: dict[uuid.UUID, Optional[str]] = {}
+        for outreach in outreach_rows:
+            if outreach.email_status is EmailStatus.SENT:
+                sent_application_ids.add(outreach.application_id)
+            if outreach.application_id not in known_emails and outreach.hr_email:
+                known_emails[outreach.application_id] = outreach.hr_email
+                verification_sources[outreach.application_id] = (
+                    outreach.source_verification
+                )
+
+        results: list[ColdMailBatchItem] = []
+        sent = 0
+        skipped = 0
+        for application in applications:
+            if sent >= min(limit, remaining):
+                break
+            if application.id in sent_application_ids:
+                skipped += 1
+                continue
+
+            hr_email = known_emails.get(application.id)
+            if hr_email and (
+                not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", hr_email)
+                or hr_email.split("@", 1)[0].casefold()
+                in {"noreply", "no-reply", "donotreply", "support"}
+            ):
+                hr_email = None
+            if not hr_email:
+                hr_email = await find_hr_email_for_job(application.job)
+            if not hr_email:
+                skipped += 1
+                continue
+
+            try:
+                await ensure_application_documents(
+                    application, application.job, candidate
+                )
+                resume_path = resolve_resume_pdf_path(
+                    application.resume_version_path
+                )
+                if resume_path is None:
+                    raise FileNotFoundError(
+                        "A tailored resume PDF could not be prepared"
+                    )
+                await session.commit()
+                draft: OutreachDraftResult = generate_cold_email(
+                    candidate, application.job
+                )
+                delivery_reference = await send_email_message(
+                    hr_email,
+                    draft.subject,
+                    draft.body_text,
+                    reply_to=candidate.basics.email,
+                    attachment=resume_path.read_bytes(),
+                    filename=resume_path.name,
+                )
+            except (ApplicationDispatchError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Cold email failed for application %s: %s",
+                    application.id,
+                    exc,
+                )
+                results.append(
+                    ColdMailBatchItem(
+                        application=_to_application_read(
+                            application, application.job, application.analysis
+                        ),
+                        status="error",
+                        hr_email=hr_email,
+                        reason=str(exc),
+                    )
+                )
+                skipped += 1
+                continue
+
+            sent_at = datetime.now(timezone.utc)
+            application.status = ApplicationStatus.APPLIED
+            application.application_method = "cold_email"
+            application.applied_at = sent_at
+            session.add(
+                OutreachEmail(
+                    application_id=application.id,
+                    hr_email=hr_email,
+                    source_verification=(
+                        verification_sources.get(application.id)
+                        or application.job.apply_url
+                        or application.job.job_url
+                    ),
+                    subject=draft.subject,
+                    body_text=draft.body_text,
+                    email_status=EmailStatus.SENT,
+                    sent_at=sent_at,
+                )
+            )
+            application.confirmation_reference = delivery_reference
+            await session.commit()
+            await push_application_to_google_sheet(
+                application_sheet_entry(
+                    application, application.job, hr_email
+                )
+            )
+            results.append(
+                ColdMailBatchItem(
+                    application=_to_application_read(
+                        application, application.job, application.analysis
+                    ),
+                    status="sent",
+                    hr_email=hr_email,
+                )
+            )
+            sent += 1
+
+        return ColdMailBatchResponse(
+            total=len(results),
+            sent=sent,
+            skipped=skipped,
+            items=results,
+        )
 
 
 @router.post(
@@ -597,6 +893,9 @@ async def approve_application(
     )
 
     await session.commit()
+    await _push_application_to_sheet(
+        session, application, dispatch.recipient
+    )
     return _to_application_read(
         application, application.job, application.analysis
     )
@@ -633,6 +932,7 @@ async def mark_application_applied(
     if update.confirmation_reference:
         application.confirmation_reference = update.confirmation_reference
     await session.commit()
+    await _push_application_to_sheet(session, application)
     return _to_application_read(
         application, application.job, application.analysis
     )

@@ -3,7 +3,7 @@ import logging
 import re
 
 from app.db.models import Job
-from app.schemas.ai_outputs import TailoredDocumentResult
+from app.schemas.ai_outputs import OutreachDraftResult, TailoredDocumentResult
 from app.schemas.profile import Profile
 from app.services.ai.llm_router import generate_structured
 
@@ -157,6 +157,31 @@ def _deterministic_document(
         tailored_projects=tailored_projects,
         cover_letter_text=cover_letter,
     )
+
+
+def generate_cold_email(profile: Profile, job: Job) -> OutreachDraftResult:
+    title = " ".join(job.job_title.split()[:12])
+    company = " ".join(job.company_name.split()[:8])
+    name = " ".join(profile.basics.name.split()[:5])
+    subject = f"{title} at {company} — Python, FastAPI & AI"
+    body = f"""Hello Hiring Team,
+
+I’m reaching out about the {title} role at {company}. I’m {name}, a software developer focused on Python, FastAPI, and AI. My experience includes building Propques CRM and participating in the ISRO Hackathon, where I applied engineering skills to real technical challenges.
+
+I’m interested in learning what your team needs most in this role and whether my background could be useful. I enjoy turning product requirements into reliable APIs and practical AI features, while keeping implementation clear, maintainable, and focused on users.
+
+I’ve attached a tailored resume with relevant skills, projects, and experience for a quick review. If the role is still open and my profile looks relevant, would you be open to a brief conversation next week? I’d be glad to share more context about Propques CRM, the hackathon, or my FastAPI work.
+
+Thank you for your time and consideration.
+
+Best regards,
+{name}"""
+    word_count = len(re.findall(r"\b[\w+#.-]+\b", body))
+    if not 120 <= word_count <= 160:
+        raise ValueError(
+            f"Cold email template must contain 120–160 words; got {word_count}"
+        )
+    return OutreachDraftResult(subject=subject, body_text=body)
 
 
 async def generate_tailored_document(

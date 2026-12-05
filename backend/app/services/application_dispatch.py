@@ -104,7 +104,7 @@ def _resume_path(application: Application) -> Optional[Path]:
 async def ensure_application_documents(
     application: Application,
     job: Job,
-    candidate: Profile,
+    candidate: Optional[Profile],
 ) -> None:
     if _resume_path(application) is not None:
         return
@@ -141,9 +141,11 @@ async def _send_via_resend(
     recipient: str,
     subject: str,
     body: str,
-    candidate: Profile,
+    candidate: Optional[Profile],
     attachment: Optional[bytes],
     filename: str,
+    html_body: Optional[str] = None,
+    reply_to: Optional[str] = None,
 ) -> Optional[str]:
     if not settings.RESEND_API_KEY or not settings.APPLICATION_FROM_EMAIL:
         return None
@@ -154,8 +156,13 @@ async def _send_via_resend(
         "subject": subject,
         "text": body,
     }
-    if candidate.basics.email:
-        payload["reply_to"] = candidate.basics.email
+    reply_to_address = reply_to or (
+        candidate.basics.email if candidate else None
+    )
+    if reply_to_address:
+        payload["reply_to"] = reply_to_address
+    if html_body:
+        payload["html"] = html_body
     if attachment:
         payload["attachments"] = [
             {
@@ -179,17 +186,24 @@ def _smtp_send(
     recipient: str,
     subject: str,
     body: str,
-    candidate: Profile,
+    candidate: Optional[Profile],
     attachment: Optional[bytes],
     filename: str,
+    html_body: Optional[str] = None,
+    reply_to: Optional[str] = None,
 ) -> None:
     message = EmailMessage()
     message["From"] = settings.APPLICATION_FROM_EMAIL
     message["To"] = recipient
     message["Subject"] = subject
-    if candidate.basics.email:
-        message["Reply-To"] = candidate.basics.email
+    reply_to_address = reply_to or (
+        candidate.basics.email if candidate else None
+    )
+    if reply_to_address:
+        message["Reply-To"] = reply_to_address
     message.set_content(body)
+    if html_body:
+        message.add_alternative(html_body, subtype="html")
     if attachment:
         message.add_attachment(
             attachment,
@@ -218,6 +232,60 @@ def _smtp_send(
         server.send_message(message)
     finally:
         server.quit()
+
+
+async def send_email_message(
+    recipient: str,
+    subject: str,
+    body_text: str,
+    *,
+    body_html: Optional[str] = None,
+    reply_to: Optional[str] = None,
+    attachment: Optional[bytes] = None,
+    filename: str = "resume.pdf",
+) -> str:
+    errors: list[Exception] = []
+    if settings.RESEND_API_KEY and settings.APPLICATION_FROM_EMAIL:
+        try:
+            reference = await _send_via_resend(
+                recipient,
+                subject,
+                body_text,
+                None,
+                attachment,
+                filename,
+                body_html,
+                reply_to,
+            )
+            if reference:
+                return reference
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            errors.append(exc)
+            logger.exception("Resend email delivery failed")
+
+    if settings.SMTP_HOST and settings.APPLICATION_FROM_EMAIL:
+        try:
+            await asyncio.to_thread(
+                _smtp_send,
+                recipient,
+                subject,
+                body_text,
+                None,
+                attachment,
+                filename,
+                body_html,
+                reply_to,
+            )
+            return f"smtp-{uuid.uuid4().hex[:12]}"
+        except (OSError, smtplib.SMTPException) as exc:
+            errors.append(exc)
+            logger.exception("SMTP email delivery failed")
+
+    if errors:
+        raise ApplicationDispatchError(
+            "Configured email providers could not deliver the message"
+        ) from errors[-1]
+    raise ApplicationDispatchError("No email delivery provider is configured")
 
 
 async def send_application_email(

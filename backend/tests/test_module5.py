@@ -1,8 +1,10 @@
 import base64
+import csv
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from email import message_from_bytes
+from io import StringIO
 from pathlib import Path
 
 import httpx
@@ -33,8 +35,11 @@ from app.main import app, lifespan
 from app.schemas.ai_outputs import OutreachDraftResult, TailoredDocumentResult
 from app.schemas.profile import Profile
 from app.services.ai import doc_generator
+from app.services import application_dispatch
+from app.services.discovery import hr_email_finder
 from app.services.documents.pdf_builder import build_resume_pdf
 from app.services.gmail.client import GmailClient, GmailError
+from app.services.outreach import reporting
 
 
 @pytest_asyncio.fixture
@@ -52,7 +57,9 @@ async def session_factory():
 
 
 @pytest_asyncio.fixture
-async def api_client(session_factory):
+async def api_client(session_factory, monkeypatch):
+    monkeypatch.setattr(settings, "GOOGLE_SHEET_WEBHOOK_URL", None)
+
     async def override_get_db():
         async with session_factory() as session:
             yield session
@@ -207,6 +214,167 @@ def test_ai_and_auto_analyzer_defaults_are_quota_conscious() -> None:
     assert config.OPENROUTER_MODEL == "openrouter/free"
     assert config.AUTO_ANALYZE_INTERVAL_SECONDS == 120
     assert config.AUTO_ANALYZE_BATCH_SIZE == 1
+
+
+@pytest.mark.asyncio
+async def test_hr_email_finder_extracts_hiring_address_not_support() -> None:
+    job = make_job(
+        description_clean=(
+            "For technical help email support@example.test. "
+            "Applications: careers@example.test or noreply@example.test."
+        )
+    )
+
+    assert (
+        await hr_email_finder.find_hr_email_for_job(job)
+        == "careers@example.test"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hr_email_finder_extracts_hiring_address_from_apply_url() -> None:
+    job = make_job(apply_url="mailto:talent@example.test")
+
+    assert await hr_email_finder.find_hr_email_for_job(job) == "talent@example.test"
+
+
+@pytest.mark.asyncio
+async def test_hr_email_finder_scrapes_career_contact_page(monkeypatch) -> None:
+    async def public_url(_url: str) -> bool:
+        return True
+
+    async def fetch(_client, url: str):
+        if url.endswith("/contact"):
+            return "<p>Recruiting: recruiting@company.test</p>", url
+        return '<a href="/contact">Contact our team</a>', url
+
+    monkeypatch.setattr(hr_email_finder, "_is_public_url", public_url)
+    monkeypatch.setattr(hr_email_finder, "_fetch_html", fetch)
+    job = make_job(
+        description_clean="For help, contact support@example.test.",
+        apply_url="https://company.test/apply",
+        job_url="https://company.test/jobs/role",
+    )
+
+    assert (
+        await hr_email_finder.find_hr_email_for_job(job)
+        == "recruiting@company.test"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hr_email_finder_uses_mx_checked_careers_fallback(
+    monkeypatch,
+) -> None:
+    async def public_url(_url: str) -> bool:
+        return True
+
+    async def no_page(_client, _url: str):
+        return None
+
+    async def has_mx(_domain: str) -> bool:
+        return True
+
+    monkeypatch.setattr(hr_email_finder, "_is_public_url", public_url)
+    monkeypatch.setattr(hr_email_finder, "_fetch_html", no_page)
+    monkeypatch.setattr(hr_email_finder, "_has_mx_record", has_mx)
+    job = make_job(apply_url="https://company.test/apply")
+
+    assert (
+        await hr_email_finder.find_hr_email_for_job(job)
+        == "careers@company.test"
+    )
+
+
+@pytest.mark.asyncio
+async def test_google_sheet_webhook_posts_expected_entry(
+    monkeypatch,
+) -> None:
+    captured: dict = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, url: str, *, json: dict):
+            captured["url"] = url
+            captured["json"] = json
+            return FakeResponse()
+
+    monkeypatch.setattr(
+        settings, "GOOGLE_SHEET_WEBHOOK_URL", "https://hooks.example.test/jobpilot"
+    )
+    monkeypatch.setattr(
+        reporting.httpx,
+        "AsyncClient",
+        lambda **_kwargs: FakeClient(),
+    )
+
+    await reporting.push_application_to_google_sheet(
+        {
+            "date": "2026-12-04",
+            "company": "Example Corp",
+            "role": "Backend Developer",
+            "hr_email": "careers@example.test",
+            "apply_link": "https://example.test/apply",
+            "channel": "cold_email",
+            "status": "Applied",
+            "ignored": "extra",
+        }
+    )
+
+    assert captured["url"] == "https://hooks.example.test/jobpilot"
+    assert captured["json"] == {
+        "date": "2026-12-04",
+        "company": "Example Corp",
+        "role": "Backend Developer",
+        "hr_email": "careers@example.test",
+        "apply_link": "https://example.test/apply",
+        "channel": "cold_email",
+        "status": "Applied",
+    }
+
+
+@pytest.mark.asyncio
+async def test_google_sheet_webhook_failure_does_not_raise(
+    monkeypatch,
+    caplog,
+) -> None:
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, url: str, *, json: dict):
+            request = httpx.Request("POST", url)
+            response = httpx.Response(503, request=request)
+            raise httpx.HTTPStatusError(
+                "webhook unavailable",
+                request=request,
+                response=response,
+            )
+
+    monkeypatch.setattr(
+        settings, "GOOGLE_SHEET_WEBHOOK_URL", "https://hooks.example.test/jobpilot"
+    )
+    monkeypatch.setattr(
+        reporting.httpx,
+        "AsyncClient",
+        lambda **_kwargs: FakeClient(),
+    )
+
+    await reporting.push_application_to_google_sheet({"company": "Example Corp"})
+
+    assert "Google Sheets webhook sync failed" in caplog.text
 
 
 def test_daily_log_timezone_falls_back_to_utc(monkeypatch) -> None:
@@ -400,6 +568,18 @@ async def test_doc_generator_builds_verified_fallback_when_llms_fail(
     assert "Example Corp" in result.cover_letter_text
     assert result.cover_letter_text.endswith("Sincerely,\nTest Candidate")
     assert "using verified profile fallback" in caplog.text
+
+
+def test_cold_email_is_personalized_and_within_requested_word_count() -> None:
+    draft = doc_generator.generate_cold_email(make_profile(), make_job())
+
+    assert "Python Backend Developer" in draft.subject
+    assert "Example Corp" in draft.subject
+    assert "Python, FastAPI, and AI" in draft.body_text
+    assert "Propques CRM" in draft.body_text
+    assert "ISRO Hackathon" in draft.body_text
+    assert "brief conversation next week" in draft.body_text
+    assert 120 <= len(draft.body_text.split()) <= 160
 
 
 def test_pdf_builder_creates_single_page_pdf(tmp_path, monkeypatch) -> None:
@@ -703,6 +883,150 @@ async def test_mark_applied_records_portal_and_daily_groups_start_today(
 
 
 @pytest.mark.asyncio
+async def test_daily_summary_email_includes_hr_email_and_apply_link(
+    session_factory,
+    monkeypatch,
+) -> None:
+    application_id, job_id, _ = await add_application(
+        session_factory, ApplicationStatus.APPLIED
+    )
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        application = await session.get(Application, application_id)
+        job = await session.get(Job, job_id)
+        assert application is not None and job is not None
+        application.status = ApplicationStatus.HR_CONTACTED
+        application.application_method = "cold_email"
+        application.applied_at = now
+        job.apply_url = "https://example.test/role/apply"
+        session.add(
+            OutreachEmail(
+                application_id=application_id,
+                hr_email="careers@example.test",
+                subject="Application",
+                body_text="Cold email",
+                email_status=EmailStatus.SENT,
+                sent_at=now,
+            )
+        )
+        await session.commit()
+
+    captured: dict = {}
+
+    async def send_email(
+        recipient: str,
+        subject: str,
+        body_text: str,
+        *,
+        body_html: str | None = None,
+    ) -> str:
+        captured.update(
+            {
+                "recipient": recipient,
+                "subject": subject,
+                "text": body_text,
+                "html": body_html,
+            }
+        )
+        return "mock-delivery"
+
+    monkeypatch.setattr(reporting, "send_email_message", send_email)
+    target_date = reporting._to_local(now).date()
+    async with session_factory() as session:
+        result = await reporting.send_daily_summary_email(
+            session,
+            target_date=target_date,
+            recipient="reports@example.test",
+        )
+
+    assert result == {
+        "recipient": "reports@example.test",
+        "date": target_date.isoformat(),
+        "count": 1,
+    }
+    assert "careers@example.test" in captured["text"]
+    assert "https://example.test/role/apply" in captured["text"]
+    assert "<table" in captured["html"]
+    assert "careers@example.test" in captured["html"]
+    assert '<a href="https://example.test/role/apply">' in captured["html"]
+
+
+@pytest.mark.asyncio
+async def test_daily_summary_email_endpoint_returns_send_result(
+    api_client,
+    monkeypatch,
+) -> None:
+    report_date = datetime.now(timezone.utc).date().isoformat()
+
+    async def send_summary(_session):
+        return {
+            "recipient": "reports@example.test",
+            "date": report_date,
+            "count": 3,
+        }
+
+    monkeypatch.setattr(
+        applications_api, "send_daily_summary_email", send_summary
+    )
+    response = await api_client.post(
+        "/api/v1/applications/daily-log/send-email",
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "sent",
+        "recipient": "reports@example.test",
+        "date": report_date,
+        "count": 3,
+    }
+
+
+@pytest.mark.asyncio
+async def test_applied_jobs_csv_export_includes_hr_and_apply_link(
+    api_client,
+    session_factory,
+) -> None:
+    application_id, job_id, _ = await add_application(
+        session_factory, ApplicationStatus.APPLIED
+    )
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        application = await session.get(Application, application_id)
+        job = await session.get(Job, job_id)
+        assert application is not None and job is not None
+        application.application_method = "cold_email"
+        application.applied_at = now
+        job.apply_url = "https://example.test/apply-now"
+        session.add(
+            OutreachEmail(
+                application_id=application_id,
+                hr_email="talent@example.test",
+                subject="Application",
+                body_text="Cold email",
+                email_status=EmailStatus.SENT,
+                sent_at=now,
+            )
+        )
+        await session.commit()
+
+    response = await api_client.get(
+        "/api/v1/applications/daily-log/export.csv",
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    assert "text/csv" in response.headers["content-type"]
+    assert "attachment" in response.headers["content-disposition"]
+    rows = list(csv.DictReader(StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0]["Company"] == "Example Corp"
+    assert rows[0]["Role"] == "Python Backend Developer"
+    assert rows[0]["HR Email"] == "talent@example.test"
+    assert rows[0]["Apply Link"] == "https://example.test/apply-now"
+    assert rows[0]["Channel"] == "cold_email"
+
+
+@pytest.mark.asyncio
 async def test_browser_agent_submission_updates_application_and_daily_log(
     api_client,
     session_factory,
@@ -834,6 +1158,105 @@ async def test_browser_agent_reuses_existing_resume_and_cover_letter(
     assert response.json()["status"] == "needs_human_input"
     assert response.json()["application"]["status"] == ApplicationStatus.PENDING_APPROVAL.value
     assert response.json()["application"]["cover_letter_text"] == existing_cover_letter
+
+
+@pytest.mark.asyncio
+async def test_cold_mail_batch_sends_attachment_marks_applied_and_syncs_sheet(
+    api_client,
+    session_factory,
+    monkeypatch,
+    tmp_path,
+) -> None:
+    application_id, job_id, _ = await add_application(session_factory)
+    resume = tmp_path / "tailored-resume.pdf"
+    resume.write_bytes(b"%PDF cold-mail attachment")
+    async with session_factory() as session:
+        application = await session.get(Application, application_id)
+        job = await session.get(Job, job_id)
+        assert application is not None and job is not None
+        application.resume_version_path = str(resume)
+        application.cover_letter_text = "Existing tailored cover letter."
+        job.apply_url = "https://example.test/jobs/apply"
+        await session.commit()
+
+    sent: dict = {}
+    sheet_entries: list[dict] = []
+
+    async def find_email(_job) -> str:
+        return "careers@example.test"
+
+    async def send_email(
+        recipient: str,
+        subject: str,
+        body_text: str,
+        **kwargs,
+    ) -> str:
+        sent.update(
+            {
+                "recipient": recipient,
+                "subject": subject,
+                "body": body_text,
+                **kwargs,
+            }
+        )
+        return "mail-reference-123"
+
+    async def push_sheet(entry: dict) -> None:
+        sheet_entries.append(entry)
+
+    monkeypatch.setattr(
+        application_dispatch, "_resume_path", lambda _application: resume
+    )
+    monkeypatch.setattr(
+        applications_api, "resolve_resume_pdf_path", lambda _path: resume
+    )
+    monkeypatch.setattr(applications_api, "find_hr_email_for_job", find_email)
+    monkeypatch.setattr(applications_api, "send_email_message", send_email)
+    monkeypatch.setattr(
+        applications_api, "push_application_to_google_sheet", push_sheet
+    )
+
+    response = await api_client.post(
+        "/api/v1/applications/cold-mail-batch?limit=1",
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["sent"] == 1
+    assert response.json()["items"][0]["status"] == "sent"
+    assert response.json()["items"][0]["application"]["channel"] == "cold_email"
+    assert sent["recipient"] == "careers@example.test"
+    assert sent["attachment"] == b"%PDF cold-mail attachment"
+    assert "Propques CRM" in sent["body"]
+    assert "ISRO Hackathon" in sent["body"]
+    assert 120 <= len(sent["body"].split()) <= 160
+    assert sheet_entries[0]["hr_email"] == "careers@example.test"
+    assert sheet_entries[0]["channel"] == "cold_email"
+
+    async with session_factory() as session:
+        application = await session.get(Application, application_id)
+        outreach = await session.scalar(
+            select(OutreachEmail).where(
+                OutreachEmail.application_id == application_id,
+                OutreachEmail.email_status == EmailStatus.SENT,
+            )
+        )
+        assert application is not None
+        assert application.status is ApplicationStatus.APPLIED
+        assert application.confirmation_reference == "mail-reference-123"
+        assert outreach is not None
+        assert outreach.hr_email == "careers@example.test"
+
+    daily_log = await api_client.get(
+        "/api/v1/applications/daily-log",
+        headers=admin_headers(),
+    )
+    today = next(
+        group for group in daily_log.json()["groups"]
+        if group["date"] == daily_log.json()["today"]
+    )
+    assert today["items"][0]["hr_email"] == "careers@example.test"
+    assert today["items"][0]["apply_url"] == "https://example.test/jobs/apply"
 
 
 @pytest.mark.asyncio

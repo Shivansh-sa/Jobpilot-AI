@@ -66,6 +66,7 @@ export interface DailyLogItem {
   match_score: number
   channel: string
   status: string
+  hr_email: string | null
   apply_url: string | null
   applied_at: string
 }
@@ -94,6 +95,18 @@ export interface BrowserApplyResponse {
 export interface BrowserApplyBatchResponse {
   total: number
   items: BrowserApplyResponse[]
+}
+
+export interface ColdMailBatchResponse {
+  total: number
+  sent: number
+  skipped: number
+  items: Array<{
+    application: Application
+    status: string
+    hr_email: string | null
+    reason: string | null
+  }>
 }
 
 export interface Profile {

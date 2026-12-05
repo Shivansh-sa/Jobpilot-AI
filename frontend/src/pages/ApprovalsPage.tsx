@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { apiRequest, downloadFile } from '../api/client'
 import { ErrorNotice, Loading } from '../components/Feedback'
-import type { Application, BrowserApplyBatchResponse, BrowserApplyResponse, DailyLogResponse } from '../types'
+import type { Application, BrowserApplyBatchResponse, BrowserApplyResponse, ColdMailBatchResponse, DailyLogResponse } from '../types'
 
 interface ListResponse<T> { total: number; items: T[] }
 const visibleStatuses = new Set(['Shortlisted', 'Pending Approval', 'Applied', 'Interview', 'Rejected', 'Selected'])
@@ -12,7 +12,7 @@ const postStatusOptions: Record<string, string[]> = {
   'HR Contacted': ['Application Failed', 'Interview', 'Rejected', 'Selected', 'Withdrawn'],
   Interview: ['Rejected', 'Selected', 'Withdrawn'],
 }
-const channelLabel = (channel: string) => channel === 'auto_email' ? 'Auto Email' : channel === 'browser_agent' ? 'Browser Agent' : 'Portal'
+const channelLabel = (channel: string) => channel === 'auto_email' ? 'Auto Email' : channel === 'browser_agent' ? 'Browser Agent' : channel === 'cold_email' ? 'Cold Email' : 'Portal'
 
 function ChromeDebuggingHint() {
   return (
@@ -33,6 +33,8 @@ export default function ApprovalsPage() {
   const [busy, setBusy] = useState(false)
   const [agentBusy, setAgentBusy] = useState(false)
   const [batchBusy, setBatchBusy] = useState(false)
+  const [coldMailBusy, setColdMailBusy] = useState(false)
+  const [reportBusy, setReportBusy] = useState(false)
   const [browserPausedApplicationId, setBrowserPausedApplicationId] = useState('')
   const [error, setError] = useState('')
   const [dailyError, setDailyError] = useState('')
@@ -140,6 +142,32 @@ export default function ApprovalsPage() {
     finally { setBatchBusy(false) }
   }
 
+  async function sendColdMailBatch() {
+    setColdMailBusy(true); setError('')
+    try {
+      const result = await apiRequest<ColdMailBatchResponse>('/applications/cold-mail-batch?limit=5', { method: 'POST' })
+      setNotice(`Cold email sent to ${result.sent} recruiter${result.sent === 1 ? '' : 's'}; ${result.skipped} application${result.skipped === 1 ? '' : 's'} skipped.`)
+      await Promise.all([load(), loadDailyLog()])
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not send the cold-email batch.') }
+    finally { setColdMailBusy(false) }
+  }
+
+  async function emailTodayReport() {
+    setReportBusy(true); setDailyError('')
+    try {
+      const result = await apiRequest<{ status: string; recipient: string; date: string; count: number }>('/applications/daily-log/send-email', { method: 'POST' })
+      setNotice(`Today's report emailed to ${result.recipient} (${result.count} application${result.count === 1 ? '' : 's'}).`)
+    } catch (reason) { setDailyError(reason instanceof Error ? reason.message : 'Could not email today’s report.') }
+    finally { setReportBusy(false) }
+  }
+
+  async function downloadAppliedJobsCsv() {
+    setDailyError('')
+    try {
+      await downloadFile('/applications/daily-log/export.csv', 'jobpilot-applied-jobs.csv')
+    } catch (reason) { setDailyError(reason instanceof Error ? reason.message : 'Could not download the applied jobs CSV.') }
+  }
+
   async function downloadResume() {
     if (!selected) return
     const filename = `${selected.company_name}_${selected.job_title}_resume.pdf`.replace(/[^A-Za-z0-9._-]+/g, '_')
@@ -159,8 +187,8 @@ export default function ApprovalsPage() {
       `Applied Jobs Today — ${dateLabel}`,
       `Total: ${today?.count ?? 0}`,
       '',
-      'Company | Role | Match Score | Channel | Time',
-      ...rows.map((item) => `${item.company} | ${item.job_title} | ${item.match_score}/100 | ${channelLabel(item.channel)} | ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog.timezone }).format(new Date(item.applied_at))}`),
+      'Company | Role | Match Score | HR Email | Apply Link | Channel | Time',
+      ...rows.map((item) => `${item.company} | ${item.job_title} | ${item.match_score}/100 | ${item.hr_email ?? ''} | ${item.apply_url ?? ''} | ${channelLabel(item.channel)} | ${new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog.timezone }).format(new Date(item.applied_at))}`),
     ].join('\n')
     try {
       await navigator.clipboard.writeText(report)
@@ -201,20 +229,20 @@ export default function ApprovalsPage() {
 
   return (
     <div className="page-wrap py-9 sm:py-12">
-      <div className="flex flex-wrap items-end justify-between gap-5"><div><p className="eyebrow">Private workspace / human review</p><h1 className="page-title mt-2">Approval queue</h1><p className="mt-2 text-sm text-slate-400">Review tailored documents, submit manually, or let the Browser Agent apply. CAPTCHA and login steps pause for you.</p></div><div className="flex flex-wrap items-center gap-3"><span className="rounded-full border border-amber-300/15 bg-amber-300/[0.05] px-3 py-2 text-[10px] font-medium uppercase tracking-wider text-amber-200">Human review available</span><button type="button" disabled={batchBusy || agentBusy} onClick={() => void autoApplyBatch()} className="button-primary disabled:opacity-50">{batchBusy ? <LoaderCircle size={15} className="animate-spin" /> : <Check size={15} />} {batchBusy ? 'Agent filling forms...' : 'Run Auto-Apply on Shortlisted (Max 3)'}</button></div></div>
+      <div className="flex flex-wrap items-end justify-between gap-5"><div><p className="eyebrow">Private workspace / human review</p><h1 className="page-title mt-2">Approval queue</h1><p className="mt-2 text-sm text-slate-400">Review tailored documents, submit manually, or let the Browser Agent apply. CAPTCHA and login steps pause for you.</p></div><div className="flex flex-wrap items-center gap-3"><span className="rounded-full border border-amber-300/15 bg-amber-300/[0.05] px-3 py-2 text-[10px] font-medium uppercase tracking-wider text-amber-200">Human review available</span><button type="button" disabled={batchBusy || agentBusy || coldMailBusy} onClick={() => void autoApplyBatch()} className="button-primary disabled:opacity-50">{batchBusy ? <LoaderCircle size={15} className="animate-spin" /> : <Check size={15} />} {batchBusy ? 'Agent filling forms...' : 'Run Auto-Apply on Shortlisted (Max 3)'}</button><button type="button" disabled={coldMailBusy || batchBusy || agentBusy} onClick={() => void sendColdMailBatch()} className="button-secondary disabled:opacity-50">{coldMailBusy ? <LoaderCircle size={15} className="animate-spin" /> : <ExternalLink size={15} />} {coldMailBusy ? 'Finding HR emails & sending...' : 'Find HR Emails & Send Cold Mail (Batch)'}</button></div></div>
       {notice && <p role="status" className="mt-5 break-all rounded-lg border border-acid/15 bg-acid/[0.05] px-4 py-3 text-sm text-acid">{notice}</p>}
       {error && <div className="mt-4"><ErrorNotice message={error} onRetry={() => void load()} /></div>}
       <section aria-labelledby="applied-today-heading" className="panel-card mt-7 p-5 sm:p-7">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div><p className="panel-kicker">Daily application activity</p><h2 id="applied-today-heading" className="mt-1 text-lg font-semibold text-white">Applied Jobs Today</h2><p className="mt-1 text-xs text-slate-500">{todayLabel || 'Loading today’s date'}</p></div>
-          <div className="flex items-center gap-3"><span className="rounded-lg border border-acid/15 bg-acid/[0.05] px-3 py-2 text-sm font-semibold text-acid">{dailyLoading ? '…' : todayGroup?.count ?? 0} applied</span><button type="button" disabled={dailyLoading || !dailyLog} onClick={() => void copyTodayReport()} className="button-secondary !px-3 !py-2 disabled:opacity-50"><Copy size={14} /> Copy Today’s Report</button></div>
+          <div className="flex flex-wrap items-center gap-3"><span className="rounded-lg border border-acid/15 bg-acid/[0.05] px-3 py-2 text-sm font-semibold text-acid">{dailyLoading ? '…' : todayGroup?.count ?? 0} applied</span><button type="button" disabled={dailyLoading || !dailyLog || reportBusy} onClick={() => void emailTodayReport()} className="button-secondary !px-3 !py-2 disabled:opacity-50">{reportBusy ? <LoaderCircle size={14} className="animate-spin" /> : <ExternalLink size={14} />} Email Today’s Report to Me</button><button type="button" disabled={dailyLoading || !dailyLog} onClick={() => void downloadAppliedJobsCsv()} className="button-secondary !px-3 !py-2 disabled:opacity-50"><Download size={14} /> Download Sheet (CSV)</button><button type="button" disabled={dailyLoading || !dailyLog} onClick={() => void copyTodayReport()} className="button-secondary !px-3 !py-2 disabled:opacity-50"><Copy size={14} /> Copy Today’s Report</button></div>
         </div>
         {dailyError && <p role="alert" className="mt-4 text-xs text-red-300">{dailyError}</p>}
         {dailyLoading ? <p className="mt-5 text-sm text-slate-500">Loading today’s applications…</p> : (todayGroup?.items.length ?? 0) === 0 ? <p className="mt-5 text-sm text-slate-500">No applications recorded today.</p> : (
           <div className="mt-5 overflow-x-auto">
-            <table className="w-full min-w-[640px] text-left text-xs">
-              <thead className="text-[10px] uppercase tracking-wider text-slate-500"><tr><th className="pb-3 pr-4 font-medium">Company</th><th className="pb-3 pr-4 font-medium">Role</th><th className="pb-3 pr-4 font-medium">Match Score</th><th className="pb-3 pr-4 font-medium">Channel</th><th className="pb-3 font-medium">Time</th></tr></thead>
-              <tbody>{todayGroup?.items.map((item) => <tr key={item.id} className="border-t border-white/[0.06] text-slate-300"><td className="py-3 pr-4 font-medium text-white">{item.company}</td><td className="py-3 pr-4">{item.job_title}</td><td className="py-3 pr-4">{item.match_score}/100</td><td className="py-3 pr-4">{channelLabel(item.channel)}</td><td className="py-3">{new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog?.timezone }).format(new Date(item.applied_at))}</td></tr>)}</tbody>
+            <table className="w-full min-w-[960px] text-left text-xs">
+              <thead className="text-[10px] uppercase tracking-wider text-slate-500"><tr><th className="pb-3 pr-4 font-medium">Company</th><th className="pb-3 pr-4 font-medium">Role</th><th className="pb-3 pr-4 font-medium">Match Score</th><th className="pb-3 pr-4 font-medium">Channel</th><th className="pb-3 pr-4 font-medium">HR Email</th><th className="pb-3 pr-4 font-medium">Apply Link</th><th className="pb-3 font-medium">Time</th></tr></thead>
+              <tbody>{todayGroup?.items.map((item) => <tr key={item.id} className="border-t border-white/[0.06] text-slate-300"><td className="py-3 pr-4 font-medium text-white">{item.company}</td><td className="py-3 pr-4">{item.job_title}</td><td className="py-3 pr-4">{item.match_score}/100</td><td className="py-3 pr-4">{channelLabel(item.channel)}</td><td className="py-3 pr-4">{item.hr_email || '—'}</td><td className="py-3 pr-4">{item.apply_url ? <a href={item.apply_url} target="_blank" rel="noreferrer" className="text-acid underline decoration-acid/40 underline-offset-2">Open</a> : '—'}</td><td className="py-3">{new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: dailyLog?.timezone }).format(new Date(item.applied_at))}</td></tr>)}</tbody>
             </table>
           </div>
         )}

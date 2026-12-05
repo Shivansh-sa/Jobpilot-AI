@@ -60,6 +60,9 @@ class Settings(BaseSettings):
 
     APPLICATION_FROM_EMAIL: str = ""
     APPLICATION_EMAIL_TO: str = ""
+    REPORT_RECIPIENT_EMAIL: str = "srivastavashivansh8922@gmail.com"
+    GOOGLE_SHEET_WEBHOOK_URL: str | None = None
+    COLD_EMAIL_DAILY_LIMIT: int = 25
     RESEND_API_KEY: str = ""
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587
